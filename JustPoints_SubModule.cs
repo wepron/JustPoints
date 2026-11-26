@@ -20,13 +20,15 @@ namespace JustPoints
     {
         public static JustPointsSubModule Current { get; private set; }
 
-        // Копилка убийств за текущий бой. Сбрасывается в OnMapEventEnded.
         private readonly Dictionary<Hero, int> _killsInCurrentBattle = new Dictionary<Hero, int>();
         private bool _isInRealBattle = false;
         private bool _isGameFullyLoaded = false;
 
-        private const string SaveFileName = "JustPointsData.txt";
+        // Одна папка на карьеру: Configs\JustPoints\<sanitized-id>\data.txt
+        private const string DataFileName = "data.txt";
+        private const string LegacySaveFileName = "JustPointsData.txt";
         private const string FileMarker = "#JustPoints v1.0";
+        private const string CampaignIdPrefix = "CampaignId|";
 
         private string DataFolder
         {
@@ -41,8 +43,100 @@ namespace JustPoints
             }
         }
 
-        private string DataFilePath => Path.Combine(DataFolder, SaveFileName);
         private string ErrorLogPath => Path.Combine(DataFolder, "JustPoints_errors.log");
+
+        // =====================================================================
+        // ПУТИ
+        // =====================================================================
+
+        private string GetCampaignFolder(string campaignId)
+        {
+            if (string.IsNullOrEmpty(campaignId)) return null;
+            string safeId = SanitizeFolderName(campaignId);
+            if (string.IsNullOrEmpty(safeId)) return null;
+            return Path.Combine(DataFolder, safeId);
+        }
+
+        private string GetDataFilePath(string campaignId)
+        {
+            string folder = GetCampaignFolder(campaignId);
+            return folder == null ? null : Path.Combine(folder, DataFileName);
+        }
+
+        private static string SanitizeFolderName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            char[] invalid = Path.GetInvalidFileNameChars();
+            char[] chars = name.ToCharArray();
+            for (int i = 0; i < chars.Length; i++)
+            {
+                char c = chars[i];
+                if (Array.IndexOf(invalid, c) >= 0 || c == '|' || c == '\\' || c == '/')
+                    chars[i] = '_';
+            }
+            return new string(chars);
+        }
+
+        // =====================================================================
+        // МИГРАЦИЯ ИЗ СТАРЫХ РАСКЛАДОК
+        // =====================================================================
+        // Проверяем по очереди:
+        //   1) Configs\JustPoints\<id>\data.txt          — текущий формат (цель)
+        //   2) Configs\JustPoints\<id>.txt               — плоский формат «id.txt»
+        //   3) Configs\JustPoints\JustPointsData.txt     — исходный единый файл
+        // Копируем в новый путь только если CampaignId внутри совпадает.
+
+        private void MigrateLegacyIfAny(string campaignId, string newPath)
+        {
+            try
+            {
+                if (File.Exists(newPath)) return;
+
+                string folder = GetCampaignFolder(campaignId);
+                if (folder == null) return;
+
+                // 1) <id>.txt рядом с папкой
+                string flatPath = Path.Combine(DataFolder, SanitizeFolderName(campaignId) + ".txt");
+                if (TryCopyLegacyWithMatchingId(flatPath, campaignId, newPath))
+                {
+                    try { File.Delete(flatPath); } catch { }
+                    return;
+                }
+
+                // 2) старый единый JustPointsData.txt
+                string legacyPath = Path.Combine(DataFolder, LegacySaveFileName);
+                if (TryCopyLegacyWithMatchingId(legacyPath, campaignId, newPath))
+                {
+                    // Сам legacy-файл не удаляем — вдруг в нём данные другой карьеры
+                    // или пользователь ещё откатится.
+                }
+            }
+            catch (Exception ex) { LogError("MigrateLegacyIfAny", ex); }
+        }
+
+        private bool TryCopyLegacyWithMatchingId(string legacyPath, string campaignId, string newPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(legacyPath) || !File.Exists(legacyPath)) return false;
+
+                string[] lines = File.ReadAllLines(legacyPath);
+                if (lines.Length < 2) return false;
+                if (!string.Equals(lines[0].Trim(), FileMarker, StringComparison.Ordinal)) return false;
+                if (!lines[1].StartsWith(CampaignIdPrefix, StringComparison.Ordinal)) return false;
+
+                string storedId = lines[1].Substring(CampaignIdPrefix.Length);
+                if (!string.Equals(storedId, campaignId, StringComparison.Ordinal)) return false;
+
+                string dir = Path.GetDirectoryName(newPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                AtomicWriteAllLines(newPath, lines);
+                return true;
+            }
+            catch (Exception ex) { LogError("TryCopyLegacyWithMatchingId", ex); return false; }
+        }
 
         // =====================================================================
         // ЖИЗНЕННЫЙ ЦИКЛ
@@ -98,10 +192,6 @@ namespace JustPoints
         // =====================================================================
         // ФЛАГ «НАСТОЯЩИЙ БОЙ»
         // =====================================================================
-        // Арена, турнир, тренировка — это Mission без MapEvent.
-        // Настоящий бой (поле, штурм, вылазка, рейд, засада) — MapEvent
-        // с участием MainParty.
-        // =====================================================================
 
         private void OnMapEventStarted(MapEvent mapEvent, PartyBase attackerParty, PartyBase defenderParty)
         {
@@ -143,7 +233,6 @@ namespace JustPoints
                 try { mainHero = Hero.MainHero; }
                 catch { mainHero = null; }
 
-                // Складываем боевые убийства в общий счётчик
                 foreach (var kvp in _killsInCurrentBattle)
                 {
                     if (kvp.Key == null) continue;
@@ -152,7 +241,6 @@ namespace JustPoints
                     settings.AddKillsForHero(kvp.Key, kvp.Value);
                 }
 
-                // Начисляем очки по каждому герою
                 foreach (var kvp in _killsInCurrentBattle)
                 {
                     Hero hero = kvp.Key;
@@ -174,8 +262,6 @@ namespace JustPoints
             catch (Exception ex) { LogError("OnMapEventEnded", ex); }
         }
 
-        // Вызывается из JustPointsMissionBehavior.OnAgentRemoved.
-        // Считает ЛИЧНЫЕ убийства героев клана игрока. Только в настоящем бою.
         public void OnAgentRemovedInternal(Agent affectedAgent, Agent affectorAgent, AgentState agentState, KillingBlow killingBlow)
         {
             try
@@ -189,7 +275,6 @@ namespace JustPoints
                 if (affectedAgent.Team == null || affectorAgent.Team == null) return;
                 if (!affectorAgent.Team.IsEnemyOf(affectedAgent.Team)) return;
 
-                // Кто убийца? — только человек, никогда не маунт.
                 CharacterObject killerChar = affectorAgent.Character as CharacterObject;
                 if (killerChar == null) return;
                 Hero killerHero = killerChar.HeroObject;
@@ -221,18 +306,6 @@ namespace JustPoints
 
         // =====================================================================
         // ПРОВЕРКА: ЕСТЬ ЛИ КУДА ТРАТИТЬ ОЧКИ
-        // =====================================================================
-        // Метод отвечает на простой вопрос: есть ли у героя ХОТЬ ОДИН
-        // свободный слот, чтобы вложить очередное очко?
-        //
-        //   true  — есть куда вкладывать. Очки (даже «висящие») — легитимные,
-        //           их не трогаем, мод продолжает начислять.
-        //   false — все слоты забиты. Любые очки в Unspent* — «лишние»,
-        //           их можно безопасно обнулить.
-        //
-        // ВАЖНО: в этой проверке НЕ сравниваем Unspent с remainingCapacity.
-        // Иначе при равном количестве («2 очка, 2 слота») метод ошибочно
-        // решал бы, что место кончилось, и сносил бы нормальные очки.
         // =====================================================================
 
         private static bool CanHeroSpendMoreFocus(Hero hero)
@@ -279,8 +352,6 @@ namespace JustPoints
                 }
                 catch { }
 
-                // DefaultCharacterAttributes.All в API нет — перебираем шесть базовых
-                // атрибутов вручную (Vigor, Control, Endurance, Cunning, Social, Intelligence).
                 var attributes = new[]
                 {
                     DefaultCharacterAttributes.Vigor,
@@ -305,12 +376,6 @@ namespace JustPoints
             catch { return true; }
         }
 
-        // Принудительно обнуляет уже выданные, но невложимые очки.
-        // Вызывается при загрузке сейва и после каждого боя.
-        //
-        // Работает ТОЛЬКО когда CanHeroSpendMore* вернул false, то есть
-        // свободных слотов ноль. Если хоть один слот есть — очки не трогаем:
-        // это нормальные «нераспределённые», игрок сам их разложит.
         private void CleanupUnspendablePoints()
         {
             try
@@ -330,17 +395,11 @@ namespace JustPoints
                     if (hero.HeroState == Hero.CharacterStates.Dead) continue;
                     if (hero.HeroDeveloper == null) continue;
 
-                    // Фокус: свободных скилл-слотов ноль — обнуляем висящие очки.
                     if (!CanHeroSpendMoreFocus(hero) && hero.HeroDeveloper.UnspentFocusPoints > 0)
-                    {
                         hero.HeroDeveloper.UnspentFocusPoints = 0;
-                    }
 
-                    // Атрибуты: все шесть на максимуме — обнуляем висящие очки.
                     if (!CanHeroSpendMoreAttributes(hero) && hero.HeroDeveloper.UnspentAttributePoints > 0)
-                    {
                         hero.HeroDeveloper.UnspentAttributePoints = 0;
-                    }
                 }
             }
             catch (Exception ex) { LogError("CleanupUnspendablePoints", ex); }
@@ -369,8 +428,6 @@ namespace JustPoints
                 {
                     if (!CanHeroSpendMoreFocus(hero))
                     {
-                        // Свободных слотов нет — обнуляем накопитель «убийств до очка»,
-                        // чтобы он не рос впустую. Само начисление не производим.
                         if (settings.GetKillsForFocus(hero) != 0)
                             settings.SetKillsForFocus(hero, 0);
                     }
@@ -462,7 +519,7 @@ namespace JustPoints
         }
 
         // =====================================================================
-        // СПИСОК ЧЛЕНОВ КЛАНА (для автоочистки)
+        // СПИСОК ЧЛЕНОВ КЛАНА
         // =====================================================================
 
         private List<string> GetCurrentClanMemberIds()
@@ -506,22 +563,28 @@ namespace JustPoints
                 string currentCampaignId = Campaign.Current.UniqueGameId;
                 if (string.IsNullOrEmpty(currentCampaignId)) return;
 
-                if (!File.Exists(DataFilePath)) return;
+                string filePath = GetDataFilePath(currentCampaignId);
+                if (string.IsNullOrEmpty(filePath)) return;
 
-                string[] lines = File.ReadAllLines(DataFilePath);
-                if (lines.Length < 2) return;
+                if (!File.Exists(filePath))
+                    MigrateLegacyIfAny(currentCampaignId, filePath);
 
-                if (!string.Equals(lines[0].Trim(), FileMarker, StringComparison.Ordinal))
-                    return;
+                if (!File.Exists(filePath)) return;
 
-                string campaignLine = lines[1];
-                string[] campaignParts = campaignLine.Split('|');
-                if (campaignParts.Length < 2 || campaignParts[0] != "CampaignId") return;
-                string storedCampaignId = campaignParts[1];
-                if (!string.Equals(storedCampaignId, currentCampaignId, StringComparison.Ordinal))
-                    return;
+                string[] lines = File.ReadAllLines(filePath);
+                if (lines.Length < 1) return;
+                if (!string.Equals(lines[0].Trim(), FileMarker, StringComparison.Ordinal)) return;
 
-                for (int i = 2; i < lines.Length; i++)
+                int dataStart = 1;
+                if (lines.Length >= 2 && lines[1].StartsWith(CampaignIdPrefix, StringComparison.Ordinal))
+                {
+                    string storedId = lines[1].Substring(CampaignIdPrefix.Length);
+                    if (!string.Equals(storedId, currentCampaignId, StringComparison.Ordinal))
+                        return;
+                    dataStart = 2;
+                }
+
+                for (int i = dataStart; i < lines.Length; i++)
                 {
                     string line = lines[i];
                     if (string.IsNullOrWhiteSpace(line)) continue;
@@ -564,10 +627,17 @@ namespace JustPoints
                 string currentCampaignId = Campaign.Current.UniqueGameId;
                 if (string.IsNullOrEmpty(currentCampaignId)) return;
 
+                string filePath = GetDataFilePath(currentCampaignId);
+                if (string.IsNullOrEmpty(filePath)) return;
+
+                string dir = Path.GetDirectoryName(filePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
                 var lines = new List<string>
                 {
                     FileMarker,
-                    "CampaignId|" + currentCampaignId
+                    CampaignIdPrefix + currentCampaignId
                 };
 
                 foreach (var kvp in settings.AccumulatedKills)
@@ -582,7 +652,7 @@ namespace JustPoints
                     if (!string.IsNullOrEmpty(kvp.Key))
                         lines.Add($"Attr|{kvp.Key}|{kvp.Value}");
 
-                AtomicWriteAllLines(DataFilePath, lines);
+                AtomicWriteAllLines(filePath, lines);
             }
             catch (Exception ex) { LogError("SaveData", ex); }
         }
@@ -599,7 +669,6 @@ namespace JustPoints
             catch { }
         }
 
-        // Убираем данные о героях, которых больше нет в клане.
         private void CleanupStaleHeroes()
         {
             try
