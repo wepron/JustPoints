@@ -42,8 +42,8 @@ namespace JustPoints
 
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
         [SettingPropertyInteger("{=JP_PlayerKillsPerFocus}Kills per focus point (Player)", 1, 100000, Order = 1, RequireRestart = false, HintText = "{=JP_PlayerKillsPerFocus_Hint}Kills required to gain 1 focus point for player.")]
-        public int PlayerKillsPerFocus { get; set; } = 500;
-
+        public int PlayerKillsPerFocus { get; set; } = 50;
+        
         private bool _enableFamilyFocus = false;
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
         [SettingPropertyBool("{=JP_EnableFamilyFocus}Enable (Family)", Order = 2, RequireRestart = false, HintText = "{=JP_EnableFamilyFocus_Hint}Enable focus points from kills for family members.")]
@@ -55,7 +55,7 @@ namespace JustPoints
 
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
         [SettingPropertyInteger("{=JP_FamilyKillsPerFocus}Kills per focus point (Family)", 1, 100000, Order = 3, RequireRestart = false, HintText = "{=JP_FamilyKillsPerFocus_Hint}Kills required to gain 1 focus point for family members.")]
-        public int FamilyKillsPerFocus { get; set; } = 500;
+        public int FamilyKillsPerFocus { get; set; } = 15;
 
         private bool _enableCompanionFocus = false;
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
@@ -68,7 +68,7 @@ namespace JustPoints
 
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
         [SettingPropertyInteger("{=JP_CompanionKillsPerFocus}Kills per focus point (Companions)", 1, 100000, Order = 5, RequireRestart = false, HintText = "{=JP_CompanionKillsPerFocus_Hint}Kills required to gain 1 focus point for companions.")]
-        public int CompanionKillsPerFocus { get; set; } = 500;
+        public int CompanionKillsPerFocus { get; set; } = 15;
 
         // =============================================================
         // ATTRIBUTE POINTS
@@ -85,7 +85,7 @@ namespace JustPoints
 
         [SettingPropertyGroup("{=JP_GroupAttribute}Attribute Points")]
         [SettingPropertyInteger("{=JP_PlayerKillsPerAttribute}Kills per attribute point (Player)", 1, 100000, Order = 1, RequireRestart = false, HintText = "{=JP_PlayerKillsPerAttribute_Hint}Kills required to gain 1 attribute point for player.")]
-        public int PlayerKillsPerAttribute { get; set; } = 2000;
+        public int PlayerKillsPerAttribute { get; set; } = 200;
 
         private bool _enableFamilyAttribute = false;
         [SettingPropertyGroup("{=JP_GroupAttribute}Attribute Points")]
@@ -98,7 +98,7 @@ namespace JustPoints
 
         [SettingPropertyGroup("{=JP_GroupAttribute}Attribute Points")]
         [SettingPropertyInteger("{=JP_FamilyKillsPerAttribute}Kills per attribute point (Family)", 1, 100000, Order = 3, RequireRestart = false, HintText = "{=JP_FamilyKillsPerAttribute_Hint}Kills required to gain 1 attribute point for family members.")]
-        public int FamilyKillsPerAttribute { get; set; } = 2000;
+        public int FamilyKillsPerAttribute { get; set; } = 60;
 
         private bool _enableCompanionAttribute = false;
         [SettingPropertyGroup("{=JP_GroupAttribute}Attribute Points")]
@@ -111,7 +111,7 @@ namespace JustPoints
 
         [SettingPropertyGroup("{=JP_GroupAttribute}Attribute Points")]
         [SettingPropertyInteger("{=JP_CompanionKillsPerAttribute}Kills per attribute point (Companions)", 1, 100000, Order = 5, RequireRestart = false, HintText = "{=JP_CompanionKillsPerAttribute_Hint}Kills required to gain 1 attribute point for companions.")]
-        public int CompanionKillsPerAttribute { get; set; } = 2000;
+        public int CompanionKillsPerAttribute { get; set; } = 60;
 
         // =============================================================
         // DICTIONARIES (хранятся в JSON-настройках MCM)
