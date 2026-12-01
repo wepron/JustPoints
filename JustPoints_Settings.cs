@@ -1,9 +1,8 @@
-﻿using MCM.Abstractions.Attributes;
+using MCM.Abstractions.Attributes;
 using MCM.Abstractions.Attributes.v2;
 using MCM.Abstractions.Base.Global;
 using System;
 using System.Collections.Generic;
-using System.IO;
 using TaleWorlds.CampaignSystem;
 
 namespace JustPoints
@@ -24,7 +23,15 @@ namespace JustPoints
         public bool EnableMod
         {
             get => _enableMod;
-            set { if (_enableMod != value) { _enableMod = value; OnPropertyChanged(nameof(EnableMod)); } }
+            set
+            {
+                if (_enableMod != value)
+                {
+                    _enableMod = value;
+                    OnPropertyChanged(nameof(EnableMod));
+                    JustPointsLogger.Info($"Setting changed: EnableMod = {value}");
+                }
+            }
         }
 
         // =============================================================
@@ -43,7 +50,7 @@ namespace JustPoints
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
         [SettingPropertyInteger("{=JP_PlayerKillsPerFocus}Kills per focus point (Player)", 1, 100000, Order = 1, RequireRestart = false, HintText = "{=JP_PlayerKillsPerFocus_Hint}Kills required to gain 1 focus point for player.")]
         public int PlayerKillsPerFocus { get; set; } = 50;
-        
+
         private bool _enableFamilyFocus = false;
         [SettingPropertyGroup("{=JP_GroupFocus}Focus Points")]
         [SettingPropertyBool("{=JP_EnableFamilyFocus}Enable (Family)", Order = 2, RequireRestart = false, HintText = "{=JP_EnableFamilyFocus_Hint}Enable focus points from kills for family members.")]
@@ -114,6 +121,27 @@ namespace JustPoints
         public int CompanionKillsPerAttribute { get; set; } = 60;
 
         // =============================================================
+        // LOGGING (в самом низу меню)
+        // =============================================================
+
+        private bool _enableLogging = false;
+        [SettingPropertyGroup("{=JP_GroupLogging}Logging", GroupOrder = 100)]
+        [SettingPropertyBool("{=JP_EnableLogging}Enable logging", Order = 0, RequireRestart = false, HintText = "{=JP_EnableLogging_Hint}Write detailed diagnostic logs to Documents\\Mount and Blade II Bannerlord\\Configs\\JustPoints\\Logs.")]
+        public bool EnableLogging
+        {
+            get => _enableLogging;
+            set
+            {
+                if (_enableLogging != value)
+                {
+                    _enableLogging = value;
+                    OnPropertyChanged(nameof(EnableLogging));
+                    JustPointsLogger.Info($"Setting changed: EnableLogging = {value}", force: true);
+                }
+            }
+        }
+
+        // =============================================================
         // DICTIONARIES (хранятся в JSON-настройках MCM)
         // =============================================================
 
@@ -156,42 +184,24 @@ namespace JustPoints
             if (hero == null || killsToAdd <= 0) return;
             SetKillsForFocus(hero, GetKillsForFocus(hero) + killsToAdd);
         }
-
         public int GetKillsForAttribute(Hero hero)
         {
             if (hero == null) return 0;
             return AccumulatedKillsForAttribute.TryGetValue(hero.StringId, out int kills) ? kills : 0;
         }
-
         public void SetKillsForAttribute(Hero hero, int kills)
         {
             if (hero == null) return;
             AccumulatedKillsForAttribute[hero.StringId] = kills;
         }
-
         public void AddKillsForAttribute(Hero hero, int killsToAdd)
         {
             if (hero == null || killsToAdd <= 0) return;
             SetKillsForAttribute(hero, GetKillsForAttribute(hero) + killsToAdd);
         }
-
-        // =============================================================
-        // LOG (для ошибок MCM)
-        // =============================================================
-
         public static void LogMcmError(string context, Exception ex)
         {
-            try
-            {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                    "Mount and Blade II Bannerlord", "Configs", "JustPoints");
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                string path = Path.Combine(dir, "JustPoints_mcm_errors.log");
-                File.AppendAllText(path,
-                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [{context}] {ex.Message}\n{ex.StackTrace}\n\n");
-            }
-            catch { }
+            JustPointsLogger.Error($"MCM:{context}", ex);
         }
     }
 }

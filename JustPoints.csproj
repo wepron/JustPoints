@@ -32,7 +32,7 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">
     <DebugSymbols>true</DebugSymbols>
-    <OutputPath>D:\Games\Mount.and.Blade.II.Bannerlord.v1.5.7-P2P\Modules\JustPoints\bin\Win64_Shipping_Client\</OutputPath>
+    <OutputPath>D:\Games\Mount &amp; Blade II Bannerlord\Modules\JustPoints\bin\Win64_Shipping_Client\</OutputPath>
     <DefineConstants>DEBUG;TRACE</DefineConstants>
     <DebugType>full</DebugType>
     <PlatformTarget>x64</PlatformTarget>
@@ -263,6 +263,7 @@
     </Reference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="JustPoints_Logger.cs" />
     <Compile Include="JustPoints_Settings.cs" />
     <Compile Include="JustPoints_SubModule.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
