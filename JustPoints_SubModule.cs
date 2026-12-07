@@ -1,4 +1,4 @@
-using MCM.Abstractions.Base.Global;
+using HarmonyLib;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -12,7 +12,6 @@ using TaleWorlds.CampaignSystem.Extensions;
 using TaleWorlds.CampaignSystem.MapEvents;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.Core;
-using TaleWorlds.Engine;
 using TaleWorlds.Library;
 using TaleWorlds.Localization;
 using TaleWorlds.ModuleManager;
@@ -21,11 +20,15 @@ using Path = System.IO.Path;
 
 namespace JustPoints
 {
+
     public class JustPointsSubModule : MBSubModuleBase
     {
         public static JustPointsSubModule Current { get; private set; }
 
+        private Harmony _harmony;
+
         private readonly Dictionary<Hero, int> _killsInCurrentBattle = new Dictionary<Hero, int>();
+        private readonly Dictionary<Hero, int> _knockoutsInCurrentBattle = new Dictionary<Hero, int>();
         private readonly HashSet<string> _loggedFirstKillHeroesInBattle = new HashSet<string>();
 
         private bool _isInRealBattle = false;
@@ -34,6 +37,7 @@ namespace JustPoints
 
         // Счетчики диагностики боя
         private int _statTotalDeaths = 0;
+        private int _statTotalUnconscious = 0;
         private int _statNoBattle = 0;
         private int _statNotHuman = 0;
         private int _statNotEnemy = 0;
@@ -46,6 +50,51 @@ namespace JustPoints
         private const string LegacySaveFileName = "JustPointsData.txt";
         private const string FileMarker = "#JustPoints v1.0";
         private const string CampaignIdPrefix = "CampaignId|";
+
+        // Кэш Reflection для интеграции с Hero's Path
+        private static bool _herosPathChecked = false;
+        private static PropertyInfo _hpTemplateStoreInstanceProp;
+        private static PropertyInfo _hpTemplateListProp;
+        private static MethodInfo _hpFindHeroTemplateMethod;
+        private static ConstructorInfo _hpHeroTargetCtor;
+        private static MethodInfo _hpCatchUpMethod;
+
+        public void OnSimulatedHitInternal(CharacterObject strikerTroop, CharacterObject struckTroop, int damage, bool isKnockout)
+        {
+            try
+            {
+                if (Mission.Current != null) return;
+                var settings = JustPointsSettings.Instance;
+                if (settings == null || !settings.EnableMod || !settings.CountSimulatedBattles) return;
+                if (!_isInRealBattle) return;
+
+                if (strikerTroop == null || struckTroop == null) return;
+                Hero killerHero = strikerTroop.HeroObject;
+                if (killerHero == null || !IsClanHeroForCounting(killerHero)) return;
+
+                JustPointsLogger.Info(
+                    $"Simulated finishing strike: Hero='{killerHero.Name}' ({killerHero.StringId}), " +
+                    $"Victim='{struckTroop.Name}', Damage={damage}, IsKnockout={isKnockout}");
+
+                if (isKnockout)
+                {
+                    if (!settings.CountKnockouts) return;
+                    if (_knockoutsInCurrentBattle.ContainsKey(killerHero))
+                        _knockoutsInCurrentBattle[killerHero]++;
+                    else
+                        _knockoutsInCurrentBattle[killerHero] = 1;
+                }
+                else
+                {
+                    if (_killsInCurrentBattle.ContainsKey(killerHero))
+                        _killsInCurrentBattle[killerHero]++;
+                    else
+                        _killsInCurrentBattle[killerHero] = 1;
+                }
+            }
+            catch (Exception ex) { LogError("OnSimulatedHitInternal", ex); }
+        }
+
 
         private string DataFolder
         {
@@ -93,7 +142,7 @@ namespace JustPoints
         }
 
         // =====================================================================
-        // МИГРАЦИЯ ИЗ СТАРЫХ РАСКЛАДОК
+        // МИГРАЦИЯ И АВТООЧИСТКА СТАРЫХ КАРЬЕР
         // =====================================================================
 
         private void MigrateLegacyIfAny(string campaignId, string newPath)
@@ -146,28 +195,240 @@ namespace JustPoints
             catch (Exception ex) { LogError("TryCopyLegacyWithMatchingId", ex); return false; }
         }
 
+        private void CleanupOrphanedCampaignFolders(string currentCampaignId)
+        {
+            try
+            {
+                string savesRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    "Mount and Blade II Bannerlord", "Game Saves");
+
+                if (!Directory.Exists(savesRoot))
+                {
+                    JustPointsLogger.Warn($"CleanupOrphaned: Game Saves folder not found at '{savesRoot}'.");
+                    return;
+                }
+
+                var activeCampaignIds = new HashSet<string>(StringComparer.Ordinal);
+                string safeCurrentId = SanitizeFolderName(currentCampaignId);
+                if (!string.IsNullOrEmpty(safeCurrentId))
+                    activeCampaignIds.Add(safeCurrentId);
+
+                string[] savFiles = Directory.GetFiles(savesRoot, "*.sav", SearchOption.AllDirectories);
+                foreach (string savPath in savFiles)
+                {
+                    string id = ExtractUniqueGameIdFromSave(savPath);
+                    if (!string.IsNullOrEmpty(id))
+                        activeCampaignIds.Add(id);
+                }
+
+                JustPointsLogger.Info($"CleanupOrphaned: Scanned {savFiles.Length} save file(s), found {activeCampaignIds.Count} active CampaignId(s).");
+
+                if (!Directory.Exists(DataFolder)) return;
+
+                DateTime ageThreshold = DateTime.Now.AddDays(-1);
+                foreach (string dir in Directory.GetDirectories(DataFolder))
+                {
+                    string folderName = Path.GetFileName(dir);
+                    if (string.IsNullOrEmpty(folderName)) continue;
+                    if (string.Equals(folderName, "Logs", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    if (activeCampaignIds.Contains(folderName)) continue;
+
+                    DirectoryInfo di = new DirectoryInfo(dir);
+                    if (di.LastWriteTime > ageThreshold)
+                    {
+                        JustPointsLogger.Info($"CleanupOrphaned: Keeping recent folder '{folderName}' (modified {di.LastWriteTime}).");
+                        continue;
+                    }
+
+                    try
+                    {
+                        Directory.Delete(dir, true);
+                        JustPointsLogger.Info($"CleanupOrphaned: Deleted orphaned campaign folder '{folderName}'.");
+                    }
+                    catch (Exception ex)
+                    {
+                        LogError($"CleanupOrphaned.Delete({folderName})", ex);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("CleanupOrphanedCampaignFolders", ex);
+            }
+        }
+
+        private static string ExtractUniqueGameIdFromSave(string savPath)
+        {
+            try
+            {
+                using (var fs = new FileStream(savPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    const string marker = "\"UniqueGameId\":\"";
+                    const int maxHeaderBytes = 1024 * 1024;
+                    byte[] chunk = new byte[4096];
+                    var sb = new StringBuilder();
+                    int totalRead = 0;
+
+                    while (totalRead < maxHeaderBytes)
+                    {
+                        int read = fs.Read(chunk, 0, chunk.Length);
+                        if (read <= 0) break;
+                        totalRead += read;
+                        sb.Append(Encoding.UTF8.GetString(chunk, 0, read));
+                        string current = sb.ToString();
+                        int idx = current.IndexOf(marker, StringComparison.Ordinal);
+                        if (idx >= 0)
+                        {
+                            int start = idx + marker.Length;
+                            int end = current.IndexOf('"', start);
+                            if (end > start)
+                            {
+                                string rawId = current.Substring(start, end - start);
+                                return SanitizeFolderName(rawId);
+                            }
+                        }
+                        if (current.IndexOf("}}", StringComparison.Ordinal) >= 0)
+                            break;
+                    }
+                    return null;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        // =====================================================================
+        // ИНТЕГРАЦИЯ С HERO'S PATH
+        // =====================================================================
+        private static void InitHerosPathReflection()
+        {
+            if (_herosPathChecked) return;
+            _herosPathChecked = true;
+            try
+            {
+                Assembly hpAssembly = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => a.GetName().Name.StartsWith("HeroPathAutoBuildAssignment", StringComparison.OrdinalIgnoreCase));
+                if (hpAssembly == null)
+                {
+                    JustPointsLogger.Info("Hero's Path assembly not found (optional integration skipped).");
+                    return;
+                }
+                Type storeType = hpAssembly.GetType("HeroPathAutoBuildAssignment.Data.TemplateStore");
+                Type charUtilsType = hpAssembly.GetType("HeroPathAutoBuildAssignment.Utils.CharacterUtils");
+                Type targetType = hpAssembly.GetType("HeroPathAutoBuildAssignment.Models.HeroAutoAssignTarget");
+                Type autoAssignType = hpAssembly.GetType("HeroPathAutoBuildAssignment.Behaviors.AutoAssign");
+                if (storeType == null || charUtilsType == null || targetType == null || autoAssignType == null)
+                {
+                    JustPointsLogger.Warn("Hero's Path detected, but expected types were not found.");
+                    return;
+                }
+                _hpTemplateStoreInstanceProp = storeType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static);
+                _hpTemplateListProp = storeType.GetProperty("TemplateList", BindingFlags.Public | BindingFlags.Instance);
+                _hpFindHeroTemplateMethod = charUtilsType.GetMethod("FindHeroAssignedTemplate", BindingFlags.Public | BindingFlags.Static);
+                _hpHeroTargetCtor = targetType.GetConstructor(new[] { typeof(Hero) });
+                _hpCatchUpMethod = autoAssignType.GetMethod("CatchUpAssignedHero", BindingFlags.Public | BindingFlags.Static);
+                if (_hpTemplateStoreInstanceProp != null && _hpTemplateListProp != null &&
+                _hpFindHeroTemplateMethod != null && _hpHeroTargetCtor != null && _hpCatchUpMethod != null)
+                {
+                    JustPointsLogger.Info("Hero's Path integration initialized successfully.");
+                }
+                else
+                {
+                    JustPointsLogger.Warn("Hero's Path detected, but one or more reflection members are missing.");
+                    _hpCatchUpMethod = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                JustPointsLogger.Error("InitHerosPathReflection", ex);
+                _hpCatchUpMethod = null;
+            }
+        }
+        private static void TryTriggerHerosPath(Hero hero)
+        {
+            try
+            {
+                var settings = JustPointsSettings.Instance;
+                if (settings == null || !settings.EnableHerosPathIntegration) return;
+                InitHerosPathReflection();
+                if (_hpCatchUpMethod == null || hero == null) return;
+                object storeInstance = _hpTemplateStoreInstanceProp.GetValue(null);
+                if (storeInstance == null) return;
+                object templateList = _hpTemplateListProp.GetValue(storeInstance);
+                if (templateList == null) return;
+                object assignedTemplate = _hpFindHeroTemplateMethod.Invoke(null, new object[] { hero, templateList });
+                if (assignedTemplate == null) return;
+                object target = _hpHeroTargetCtor.Invoke(new object[] { hero });
+                if (target == null) return;
+                _hpCatchUpMethod.Invoke(null, new object[] { target, assignedTemplate });
+                JustPointsLogger.Info($"Triggered Hero's Path CatchUpAssignedHero for '{hero.Name}' ({hero.StringId}).");
+                // Fallback: Hero's Path перестаёт тратить очки характеристик, если все 90 квадратиков фокуса заполнены.
+                if (hero.HeroDeveloper != null &&
+                hero.HeroDeveloper.UnspentAttributePoints > 0 &&
+                !CanHeroSpendMoreFocus(hero) &&
+                CanHeroSpendMoreAttributes(hero))
+                {
+                    int maxAttr = Campaign.Current?.Models?.CharacterDevelopmentModel?.MaxAttribute ?? 10;
+                    var attributes = new[]
+                        {
+                        DefaultCharacterAttributes.Vigor,
+                        DefaultCharacterAttributes.Control,
+                        DefaultCharacterAttributes.Endurance,
+                        DefaultCharacterAttributes.Cunning,
+                        DefaultCharacterAttributes.Social,
+                        DefaultCharacterAttributes.Intelligence,
+                        };
+                    while (hero.HeroDeveloper.UnspentAttributePoints > 0 && CanHeroSpendMoreAttributes(hero))
+                    {
+                        CharacterAttribute lowestAttr = null;
+                        int lowestVal = int.MaxValue;
+                        foreach (var attr in attributes)
+                        {
+                            if (attr == null) continue;
+                            int val = hero.GetAttributeValue(attr);
+                            if (val < maxAttr && val < lowestVal)
+                            {
+                                lowestVal = val;
+                                lowestAttr = attr;
+                            }
+                        }
+                        if (lowestAttr == null) break;
+                        hero.HeroDeveloper.AddAttribute(lowestAttr, 1, true);
+                    }
+                    JustPointsLogger.Info($"Filled remaining attributes up to cap for '{hero.Name}' ({hero.StringId}).");
+                }
+            }
+            catch (Exception ex)
+            {
+                JustPointsLogger.Error($"TryTriggerHerosPath({hero?.StringId ?? "null"})", ex);
+            }
+        }
         // =====================================================================
         // ЖИЗНЕННЫЙ ЦИКЛ
         // =====================================================================
-
         protected override void OnSubModuleLoad()
         {
             base.OnSubModuleLoad();
             Current = this;
-
             try
             {
+                _harmony = new Harmony("bannerlord.mod.justpoints");
+
+                JustPointsCharacterTooltipPatch.Apply(_harmony);
+                JustPointsSimulationPatch.Apply(_harmony);
+
                 string modVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown";
                 string appVer = ApplicationVersion.FromParametersFile().ToString();
                 string runtimeVer = Environment.Version?.ToString() ?? "unknown";
-
                 JustPointsLogger.Info($"=== SubModule Loaded | ModVer={modVer} | AppVer={appVer} | Runtime={runtimeVer} ===");
                 JustPointsLogger.Info($"DataFolder='{DataFolder}' | LogsFolder='{JustPointsLogger.LogsFolder}'");
                 LogActiveModules();
             }
             catch (Exception ex) { LogError("OnSubModuleLoad", ex); }
         }
-
         private void LogActiveModules()
         {
             try
@@ -178,8 +439,8 @@ namespace JustPoints
                     JustPointsLogger.Warn("Active Modules list is empty or null.");
                     return;
                 }
-
                 var list = new List<string>();
+
                 foreach (var mod in modules)
                 {
                     if (mod != null && mod.IsSelected)
@@ -191,21 +452,17 @@ namespace JustPoints
             }
             catch (Exception ex) { LogError("LogActiveModules", ex); }
         }
-
         protected override void OnGameStart(Game game, IGameStarter gameStarterObject)
         {
             base.OnGameStart(game, gameStarterObject);
-
             try
             {
                 JustPointsLogger.Info($"OnGameStart called. GameType={game?.GameType?.GetType().Name ?? "null"}");
-
                 if (!(game.GameType is Campaign))
                 {
                     JustPointsLogger.Info("GameType is not Campaign (e.g. Custom Battle), skipping campaign hooks.");
                     return;
                 }
-
                 CampaignEvents.MapEventStarted.AddNonSerializedListener(this, OnMapEventStarted);
                 CampaignEvents.MapEventEnded.AddNonSerializedListener(this, OnMapEventEnded);
                 CampaignEvents.OnNewGameCreatedEvent.AddNonSerializedListener(this, OnNewGameCreated);
@@ -215,26 +472,23 @@ namespace JustPoints
             }
             catch (Exception ex) { LogError("OnGameStart", ex); }
         }
-
         public override void OnGameEnd(Game game)
         {
             JustPointsLogger.Info("OnGameEnd called.");
             try { SaveData(); } catch (Exception ex) { LogError("SaveData (OnGameEnd)", ex); }
             _isGameFullyLoaded = false;
             _isInRealBattle = false;
-            _killsInCurrentBattle.Clear();
-            _loggedFirstKillHeroesInBattle.Clear();
+            ResetBattleStats();
             try { base.OnGameEnd(game); } catch (Exception ex) { LogError("base.OnGameEnd", ex); }
         }
-
         public override void OnMissionBehaviorInitialize(Mission mission)
         {
             try
             {
                 base.OnMissionBehaviorInitialize(mission);
                 if (mission == null) return;
-
                 if (mission.GetMissionBehavior<JustPointsMissionBehavior>() == null)
+
                 {
                     mission.AddMissionBehavior(new JustPointsMissionBehavior(this));
                     string playerMapEventType = MapEvent.PlayerMapEvent?.EventType.ToString() ?? "null";
@@ -254,7 +508,8 @@ namespace JustPoints
                     return;
                 }
                 JustPointsLogger.Info(
-                $"[{context}] Settings: EnableMod={s.EnableMod}, EnableLogging={s.EnableLogging} | " +
+                $"[{context}] Settings: EnableMod={s.EnableMod}, HerosPath={s.EnableHerosPathIntegration}, Notify={s.ShowNotifications}, " +
+                $"SimBattles={s.CountSimulatedBattles}, Knockouts={s.CountKnockouts}(1:{s.KnockoutsPerKill}), EnableLogging={s.EnableLogging} | " +
                 $"Focus(P:{s.EnablePlayerFocus}/{s.PlayerKillsPerFocus}, F:{s.EnableFamilyFocus}/{s.FamilyKillsPerFocus}, C:{s.EnableCompanionFocus}/{s.CompanionKillsPerFocus}) | " +
                 $"Attr(P:{s.EnablePlayerAttribute}/{s.PlayerKillsPerAttribute}, F:{s.EnableFamilyAttribute}/{s.FamilyKillsPerAttribute}, C:{s.EnableCompanionAttribute}/{s.CompanionKillsPerAttribute})");
             }
@@ -272,6 +527,7 @@ namespace JustPoints
                 }
                 var settings = JustPointsSettings.Instance;
                 var details = new List<string>();
+
                 foreach (var hero in mainHero.Clan.Heroes)
                 {
                     if (hero == null) continue;
@@ -285,25 +541,28 @@ namespace JustPoints
                     bool canF = CanHeroSpendMoreFocus(hero);
                     bool canA = CanHeroSpendMoreAttributes(hero);
                     int kTotal = settings?.GetKillsForHero(hero) ?? 0;
+                    int koTotal = settings?.GetKnockoutsForHero(hero) ?? 0;
                     int kFocus = settings?.GetKillsForFocus(hero) ?? 0;
                     int kAttr = settings?.GetKillsForAttribute(hero) ?? 0;
                     details.Add(
                     $"  - {hero.Name} (Id={hero.StringId}, Role={role}, State={state}, Lvl={hero.Level}, Party='{partyName}', " +
-                    $"UnspentF={unspentF}[CanSpend={canF}], UnspentA={unspentA}[CanSpend={canA}], SavedKills:Total={kTotal}/F={kFocus}/A={kAttr})");
+                    $"UnspentF={unspentF}[CanSpend={canF}], UnspentA={unspentA}[CanSpend={canA}], Saved:Kills={kTotal}/KO={koTotal}/F={kFocus}/A={kAttr})");
                 }
                 JustPointsLogger.Info($"[{context}] Clan '{mainHero.Clan.Name}' Heroes ({details.Count}):{Environment.NewLine}{string.Join(Environment.NewLine, details)}");
             }
             catch (Exception ex) { LogError($"LogClanHeroesSnapshot({context})", ex); }
         }
         // =====================================================================
-        // ФЛАГ «НАСТОЯЩИЙ БОЙ» И ТЕЛЕМЕТРИЯ БИТВЫ
+        // ФЛАГ «НАСТОЯЩИЙ БОЙ», АВТОБОЙ И ТЕЛЕМЕТРИЯ БИТВЫ
         // =====================================================================
         private void ResetBattleStats()
         {
             _killsInCurrentBattle.Clear();
+            _knockoutsInCurrentBattle.Clear();
             _loggedFirstKillHeroesInBattle.Clear();
             _fallbackDetectorUsedInBattle = false;
             _statTotalDeaths = 0;
+            _statTotalUnconscious = 0;
             _statNoBattle = 0;
             _statNotHuman = 0;
             _statNotEnemy = 0;
@@ -331,18 +590,51 @@ namespace JustPoints
             }
             catch (Exception ex) { LogError("OnMapEventStarted", ex); }
         }
+/*        private void OnScoreHit(CharacterObject affectedCharacter, CharacterObject affectorCharacter, WeaponComponentData attackerWeapon, bool isBlocked, bool isSiegeEngineHit, in Blow blow, in AttackCollisionData collisionData, float damagedHp, float hitDistance, float shotDifficulty)
+        {
+            try
+            {
+                // Срабатывает только для автобоёв (когда нет активной 3D-миссии)
+                if (Mission.Current != null) return;
+                var settings = JustPointsSettings.Instance;
+                if (settings == null || !settings.EnableMod || !settings.CountSimulatedBattles) return;
+                if (!_isInRealBattle) return;
+                if (affectedCharacter == null || affectorCharacter == null) return;
+                if (affectorCharacter.HeroObject == null) return;
+                if (affectedCharacter.HitPoints > 0) return;
+                Hero killerHero = affectorCharacter.HeroObject;
+                if (!IsClanHeroForCounting(killerHero)) return;
+                bool isKnockout = blow.DamageType == DamageTypes.Blunt;
+                if (isKnockout)
+                {
+                    if (_knockoutsInCurrentBattle.ContainsKey(killerHero))
+                        _knockoutsInCurrentBattle[killerHero]++;
+                    else
+                        _knockoutsInCurrentBattle[killerHero] = 1;
+                }
+                else
+                {
+                    if (_killsInCurrentBattle.ContainsKey(killerHero))
+                        _killsInCurrentBattle[killerHero]++;
+                    else
+                        _killsInCurrentBattle[killerHero] = 1;
+                }
+            }
+            catch (Exception ex) { LogError("OnScoreHit", ex); }
+        }
+    */
         private void OnMapEventEnded(MapEvent mapEvent)
         {
             try
             {
                 bool wasInBattle = _isInRealBattle;
                 _isInRealBattle = false;
-                if (!wasInBattle && _killsInCurrentBattle.Count == 0 && _statTotalDeaths == 0)
+                if (!wasInBattle && _killsInCurrentBattle.Count == 0 && _knockoutsInCurrentBattle.Count == 0 && _statTotalDeaths == 0)
                     return;
                 JustPointsLogger.Info(
                 $"Battle ended: EventType={mapEvent?.EventType.ToString() ?? "null"}, WinningSide={mapEvent?.WinningSide.ToString() ?? "null"}, " +
-                $"TrackedKillers={_killsInCurrentBattle.Count}, FallbackUsed={_fallbackDetectorUsedInBattle} | " +
-                $"MissionStats(Deaths={_statTotalDeaths}, NoBattle={_statNoBattle}, NotHuman={_statNotHuman}, NotEnemy={_statNotEnemy}, NoHero={_statNoHero}, OtherClan={_statOtherClan}, DeadKiller={_statDeadKiller})");
+                $"TrackedKillers={_killsInCurrentBattle.Count}, TrackedKnockouters={_knockoutsInCurrentBattle.Count}, FallbackUsed={_fallbackDetectorUsedInBattle} | " +
+                $"MissionStats(Deaths={_statTotalDeaths}, Unconscious={_statTotalUnconscious}, NoBattle={_statNoBattle}, NotHuman={_statNotHuman}, NotEnemy={_statNotEnemy}, NoHero={_statNoHero}, OtherClan={_statOtherClan}, DeadKiller={_statDeadKiller})");
                 var settings = JustPointsSettings.Instance;
                 if (settings == null || !settings.EnableMod)
                 {
@@ -350,7 +642,7 @@ namespace JustPoints
                     ResetBattleStats();
                     return;
                 }
-                if (mapEvent == null || _killsInCurrentBattle.Count == 0)
+                if (mapEvent == null || (_killsInCurrentBattle.Count == 0 && _knockoutsInCurrentBattle.Count == 0))
                 {
                     ResetBattleStats();
                     return;
@@ -358,33 +650,51 @@ namespace JustPoints
                 Hero mainHero;
                 try { mainHero = Hero.MainHero; }
                 catch { mainHero = null; }
-                foreach (var kvp in _killsInCurrentBattle)
+                // Собираем всех героев клана, отличившихся в этом бою (убийствами или нокаутами)
+                var battleHeroes = new HashSet<Hero>(_killsInCurrentBattle.Keys);
+
+                foreach (var h in _knockoutsInCurrentBattle.Keys)
+                    battleHeroes.Add(h);
+                foreach (Hero hero in battleHeroes)
                 {
-                    if (kvp.Key == null) continue;
-                    if (kvp.Key.HeroState == Hero.CharacterStates.Dead)
+                    if (hero == null) continue;
+                    if (hero.HeroState == Hero.CharacterStates.Dead)
                     {
-                        JustPointsLogger.Info($"Skipping dead hero '{kvp.Key.Name}' ({kvp.Key.StringId}) with {kvp.Value} battle kills.");
+                        JustPointsLogger.Info($"Skipping dead hero '{hero.Name}' ({hero.StringId}).");
                         continue;
                     }
-                    if (kvp.Value <= 0) continue;
-                    settings.AddKillsForHero(kvp.Key, kvp.Value);
-                }
-                foreach (var kvp in _killsInCurrentBattle)
-                {
-                    Hero hero = kvp.Key;
-                    if (hero == null) continue;
-                    if (hero.HeroState == Hero.CharacterStates.Dead) continue;
                     if (hero.HeroDeveloper == null)
                     {
                         JustPointsLogger.Warn($"Hero '{hero.Name}' ({hero.StringId}) has null HeroDeveloper!");
                         continue;
                     }
+                    int directKills = _killsInCurrentBattle.TryGetValue(hero, out int k) ? k : 0;
+                    int battleKnockouts = _knockoutsInCurrentBattle.TryGetValue(hero, out int ko) ? ko : 0;
+                    int convertedKillsFromKo = 0;
+                    if (directKills > 0)
+                        settings.AddKillsForHero(hero, directKills);
+                    if (settings.CountKnockouts && battleKnockouts > 0)
+                    {
+                        int rate = Math.Max(1, settings.KnockoutsPerKill);
+                        int totalKo = settings.GetKnockoutsForHero(hero) + battleKnockouts;
+                        convertedKillsFromKo = totalKo / rate;
+                        int remainKo = totalKo % rate;
+                        settings.SetKnockoutsForHero(hero, remainKo);
+                        if (convertedKillsFromKo > 0)
+                            settings.AddKillsForHero(hero, convertedKillsFromKo);
+                        JustPointsLogger.Info(
+                        $"Knockouts for '{hero.Name}' ({hero.StringId}): +{battleKnockouts} KO -> +{convertedKillsFromKo} effective kill(s), remaining KO={remainKo}/{rate}.");
+                    }
+                    int effectiveKills = directKills + convertedKillsFromKo;
+                    if (effectiveKills <= 0) continue;
                     bool isPlayer = mainHero != null && hero == mainHero;
                     bool isCompanion = !isPlayer && hero.IsWanderer;
                     bool isFamily = !isPlayer && !isCompanion;
                     string role = isPlayer ? "Player" : (isCompanion ? "Companion" : "Family");
-                    JustPointsLogger.Info($"Processing battle kills for '{hero.Name}' ({hero.StringId}) [Role={role}, IsWanderer={hero.IsWanderer}]: +{kvp.Value} kills (Total career kills={settings.GetKillsForHero(hero)}).");
-                    ProcessHeroAwards(hero, isPlayer, isFamily, isCompanion, kvp.Value, settings);
+                    JustPointsLogger.Info(
+                    $"Processing battle progress for '{hero.Name}' ({hero.StringId}) [Role={role}]: " +
+                    $"+{directKills} kills + {convertedKillsFromKo} from KO = +{effectiveKills} effective kills (Total career kills={settings.GetKillsForHero(hero)}).");
+                    ProcessHeroAwards(hero, isPlayer, isFamily, isCompanion, effectiveKills, settings);
                 }
                 ResetBattleStats();
                 CleanupUnspendablePoints();
@@ -397,8 +707,11 @@ namespace JustPoints
         {
             try
             {
-                if (agentState != AgentState.Killed) return;
-                _statTotalDeaths++;
+                bool isKill = agentState == AgentState.Killed;
+                bool isUnconscious = agentState == AgentState.Unconscious;
+                if (!isKill && !isUnconscious) return;
+                if (isKill) _statTotalDeaths++;
+                else _statTotalUnconscious++;
                 bool inBattle = _isInRealBattle;
                 if (!inBattle && MapEvent.PlayerMapEvent != null)
                 {
@@ -421,8 +734,7 @@ namespace JustPoints
                     _statNotEnemy++;
                     return;
                 }
-                CharacterObject killerChar = affectorAgent.Character as CharacterObject;
-                if (killerChar == null || killerChar.HeroObject == null)
+                if (!(affectorAgent.Character is CharacterObject killerChar) || killerChar.HeroObject == null)
                 {
                     _statNoHero++;
                     return;
@@ -436,11 +748,25 @@ namespace JustPoints
                         _statOtherClan++;
                     return;
                 }
-                if (_killsInCurrentBattle.ContainsKey(killerHero))
-                    _killsInCurrentBattle[killerHero]++;
+                if (isKill)
+                {
+                    if (_killsInCurrentBattle.ContainsKey(killerHero))
+                        _killsInCurrentBattle[killerHero]++;
+                    else
+                        _killsInCurrentBattle[killerHero] = 1;
+                }
                 else
-                    _killsInCurrentBattle[killerHero] = 1;
-                if (!_loggedFirstKillHeroesInBattle.Contains(killerHero.StringId))
+                {
+                    var settings = JustPointsSettings.Instance;
+                    if (settings != null && settings.CountKnockouts)
+                    {
+                        if (_knockoutsInCurrentBattle.ContainsKey(killerHero))
+                            _knockoutsInCurrentBattle[killerHero]++;
+                        else
+                            _knockoutsInCurrentBattle[killerHero] = 1;
+                    }
+                }
+                if (isKill && !_loggedFirstKillHeroesInBattle.Contains(killerHero.StringId))
                 {
                     _loggedFirstKillHeroesInBattle.Add(killerHero.StringId);
                     string victimName = affectedAgent.Character?.Name?.ToString() ?? "Unknown";
@@ -564,7 +890,7 @@ DefaultCharacterAttributes.Intelligence,
             catch (Exception ex) { LogError("CleanupUnspendablePoints", ex); }
         }
         // =====================================================================
-        // НАЧИСЛЕНИЕ ОЧКОВ
+        // НАЧИСЛЕНИЕ ОЧКОВ И ЕДИНОЕ УВЕДОМЛЕНИЕ ЗА БОЙ
         // =====================================================================
         private void ProcessHeroAwards(Hero hero, bool isPlayer, bool isFamily, bool isCompanion,
         int kills, JustPointsSettings settings)
@@ -573,6 +899,10 @@ DefaultCharacterAttributes.Intelligence,
             {
                 if (hero == null || kills <= 0) return;
                 if (hero.HeroDeveloper == null) return;
+                int awardedFocus = 0;
+                int remainFocus = 0;
+                int awardedAttr = 0;
+                int remainAttr = 0;
                 // ================== FOCUS POINTS ==================
                 bool focusEnabled;
                 int focusThreshold;
@@ -600,31 +930,18 @@ DefaultCharacterAttributes.Intelligence,
                             int prevUnspent = hero.HeroDeveloper.UnspentFocusPoints;
                             hero.HeroDeveloper.UnspentFocusPoints += desiredAward;
                             int usedKills = desiredAward * focusThreshold;
-                            int remaining = totalFocusKills - usedKills;
-                            settings.SetKillsForFocus(hero, remaining);
+                            remainFocus = totalFocusKills - usedKills;
+                            awardedFocus = desiredAward;
+                            settings.SetKillsForFocus(hero, remainFocus);
                             JustPointsLogger.Info(
                             $"AWARD FOCUS: '{hero.Name}' ({hero.StringId}) +{desiredAward} focus point(s). " +
-                            $"Unspent: {prevUnspent} -> {hero.HeroDeveloper.UnspentFocusPoints}, KillsCalc: ({prevFocusKills}+{kills})={totalFocusKills}, Remaining={remaining}/{focusThreshold}.");
-                            try
-                            {
-                                TextObject msg = new TextObject("{=JP_FocusGained}Just Points: {HERO} gained {POINTS} focus point(s). Remaining kills: {REMAIN}.");
-                                msg.SetTextVariable("HERO", hero.Name);
-                                msg.SetTextVariable("POINTS", desiredAward);
-                                msg.SetTextVariable("REMAIN", remaining);
-                                if (Campaign.Current != null)
-                                    InformationManager.DisplayMessage(new InformationMessage(msg.ToString()));
-                            }
-                            catch (Exception ex) { LogError("DisplayMessage(Focus)", ex); }
+                            $"Unspent: {prevUnspent} -> {hero.HeroDeveloper.UnspentFocusPoints}, KillsCalc: ({prevFocusKills}+{kills})={totalFocusKills}, Remaining={remainFocus}/{focusThreshold}.");
                         }
                         else
                         {
                             JustPointsLogger.Info($"Focus progress for '{hero.Name}': ({prevFocusKills}+{kills})={totalFocusKills}/{focusThreshold}.");
                         }
                     }
-                }
-                else
-                {
-                    JustPointsLogger.Info($"Focus disabled or threshold<=0 for '{hero.Name}' (Enabled={focusEnabled}, Threshold={focusThreshold}).");
                 }
                 // ================== ATTRIBUTE POINTS ==================
                 bool attEnabled;
@@ -653,21 +970,12 @@ DefaultCharacterAttributes.Intelligence,
                             int prevUnspent = hero.HeroDeveloper.UnspentAttributePoints;
                             hero.HeroDeveloper.UnspentAttributePoints += desiredAward;
                             int usedKills = desiredAward * attThreshold;
-                            int remaining = totalAttKills - usedKills;
-                            settings.SetKillsForAttribute(hero, remaining);
+                            remainAttr = totalAttKills - usedKills;
+                            awardedAttr = desiredAward;
+                            settings.SetKillsForAttribute(hero, remainAttr);
                             JustPointsLogger.Info(
                             $"AWARD ATTR: '{hero.Name}' ({hero.StringId}) +{desiredAward} attribute point(s). " +
-                            $"Unspent: {prevUnspent} -> {hero.HeroDeveloper.UnspentAttributePoints}, KillsCalc: ({prevAttKills}+{kills})={totalAttKills}, Remaining={remaining}/{attThreshold}.");
-                            try
-                            {
-                                TextObject msg = new TextObject("{=JP_AttributeGained}Just Points: {HERO} gained {POINTS} attribute point(s). Remaining kills: {REMAIN}.");
-                                msg.SetTextVariable("HERO", hero.Name);
-                                msg.SetTextVariable("POINTS", desiredAward);
-                                msg.SetTextVariable("REMAIN", remaining);
-                                if (Campaign.Current != null)
-                                    InformationManager.DisplayMessage(new InformationMessage(msg.ToString()));
-                            }
-                            catch (Exception ex) { LogError("DisplayMessage(Attribute)", ex); }
+                            $"Unspent: {prevUnspent} -> {hero.HeroDeveloper.UnspentAttributePoints}, KillsCalc: ({prevAttKills}+{kills})={totalAttKills}, Remaining={remainAttr}/{attThreshold}.");
                         }
                         else
                         {
@@ -675,9 +983,42 @@ DefaultCharacterAttributes.Intelligence,
                         }
                     }
                 }
-                else
+                // Единое сводное уведомление в чат
+                if (settings.ShowNotifications && Campaign.Current != null && (awardedFocus > 0 || awardedAttr > 0))
                 {
-                    JustPointsLogger.Info($"Attribute disabled or threshold<=0 for '{hero.Name}' (Enabled={attEnabled}, Threshold={attThreshold}).");
+                    try
+                    {
+                        TextObject msg;
+                        if (awardedFocus > 0 && awardedAttr > 0)
+                        {
+                            msg = new TextObject("{=JP_BothGained}Just Points: {HERO} gained +{FOCUS} focus point(s) (rem: {REMAIN_F}) and +{ATTR} attribute point(s) (rem: {REMAIN_A}).");
+                            msg.SetTextVariable("HERO", hero.Name);
+                            msg.SetTextVariable("FOCUS", awardedFocus);
+                            msg.SetTextVariable("REMAIN_F", remainFocus);
+                            msg.SetTextVariable("ATTR", awardedAttr);
+                            msg.SetTextVariable("REMAIN_A", remainAttr);
+                        }
+                        else if (awardedFocus > 0)
+                        {
+                            msg = new TextObject("{=JP_FocusGained}Just Points: {HERO} gained {POINTS} focus point(s). Remaining kills: {REMAIN}.");
+                            msg.SetTextVariable("HERO", hero.Name);
+                            msg.SetTextVariable("POINTS", awardedFocus);
+                            msg.SetTextVariable("REMAIN", remainFocus);
+                        }
+                        else
+                        {
+                            msg = new TextObject("{=JP_AttributeGained}Just Points: {HERO} gained {POINTS} attribute point(s). Remaining kills: {REMAIN}.");
+                            msg.SetTextVariable("HERO", hero.Name);
+                            msg.SetTextVariable("POINTS", awardedAttr);
+                            msg.SetTextVariable("REMAIN", remainAttr);
+                        }
+                        InformationManager.DisplayMessage(new InformationMessage(msg.ToString()));
+                    }
+                    catch (Exception ex) { LogError("DisplayMessage(Summary)", ex); }
+                }
+                if (awardedFocus > 0 || awardedAttr > 0)
+                {
+                    TryTriggerHerosPath(hero);
                 }
             }
             catch (Exception ex) { LogError("ProcessHeroAwards", ex); }
@@ -693,6 +1034,7 @@ DefaultCharacterAttributes.Intelligence,
                 JustPointsLogger.Info($"OnNewGameCreated fired. CampaignId='{id}'");
                 _isGameFullyLoaded = true;
                 LogCurrentSettingsSnapshot("OnNewGameCreated");
+                CleanupOrphanedCampaignFolders(id);
                 LoadData();
                 CleanupStaleHeroes();
                 CleanupUnspendablePoints();
@@ -708,6 +1050,7 @@ DefaultCharacterAttributes.Intelligence,
                 JustPointsLogger.Info($"OnGameLoaded fired. CampaignId='{id}'");
                 _isGameFullyLoaded = true;
                 LogCurrentSettingsSnapshot("OnGameLoaded");
+                CleanupOrphanedCampaignFolders(id);
                 LoadData();
                 CleanupStaleHeroes();
                 CleanupUnspendablePoints();
@@ -721,6 +1064,7 @@ DefaultCharacterAttributes.Intelligence,
         private List<string> GetCurrentClanMemberIds()
         {
             var result = new List<string>();
+
             try
             {
                 if (!_isGameFullyLoaded || Campaign.Current == null) return result;
@@ -751,9 +1095,7 @@ DefaultCharacterAttributes.Intelligence,
                     JustPointsLogger.Warn("LoadData aborted: JustPointsSettings.Instance is null.");
                     return;
                 }
-                settings.AccumulatedKills.Clear();
-                settings.AccumulatedKillsForFocus.Clear();
-                settings.AccumulatedKillsForAttribute.Clear();
+                settings.ClearAllRuntimeData();
                 if (Campaign.Current == null)
                 {
                     JustPointsLogger.Warn("LoadData aborted: Campaign.Current is null.");
@@ -806,23 +1148,28 @@ DefaultCharacterAttributes.Intelligence,
                     {
                         case "Kills":
                             if (int.TryParse(value, out int kills))
-                                settings.AccumulatedKills[heroId] = kills;
+                                settings.SetKillsForHeroById(heroId, kills);
+                            break;
+                        case "KO":
+                            if (int.TryParse(value, out int ko))
+                                settings.SetKnockoutsForHeroById(heroId, ko);
                             break;
                         case "Focus":
                             if (int.TryParse(value, out int fk))
-                                settings.AccumulatedKillsForFocus[heroId] = fk;
+                                settings.SetKillsForFocusById(heroId, fk);
                             break;
                         case "Attr":
                             if (int.TryParse(value, out int ak))
-                                settings.AccumulatedKillsForAttribute[heroId] = ak;
+                                settings.SetKillsForAttributeById(heroId, ak);
                             break;
                     }
                 }
                 JustPointsLogger.Info(
                 $"LoadData completed from '{filePath}': " +
-                $"Kills=[{FormatDict(settings.AccumulatedKills)}], " +
-                $"Focus=[{FormatDict(settings.AccumulatedKillsForFocus)}], " +
-                $"Attr=[{FormatDict(settings.AccumulatedKillsForAttribute)}]");
+                $"Kills=[{FormatDict(settings.GetAllKills())}], " +
+                $"KO=[{FormatDict(settings.GetAllKnockouts())}], " +
+                $"Focus=[{FormatDict(settings.GetAllKillsForFocus())}], " +
+                $"Attr=[{FormatDict(settings.GetAllKillsForAttribute())}]");
             }
             catch (Exception ex) { LogError("LoadData", ex); }
         }
@@ -840,25 +1187,30 @@ DefaultCharacterAttributes.Intelligence,
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
                 var lines = new List<string>
+
 {
 FileMarker,
 CampaignIdPrefix + currentCampaignId
 };
-                foreach (var kvp in settings.AccumulatedKills)
+                foreach (var kvp in settings.GetAllKills())
                     if (!string.IsNullOrEmpty(kvp.Key))
                         lines.Add($"Kills|{kvp.Key}|{kvp.Value}");
-                foreach (var kvp in settings.AccumulatedKillsForFocus)
+                foreach (var kvp in settings.GetAllKnockouts())
+                    if (!string.IsNullOrEmpty(kvp.Key))
+                        lines.Add($"KO|{kvp.Key}|{kvp.Value}");
+                foreach (var kvp in settings.GetAllKillsForFocus())
                     if (!string.IsNullOrEmpty(kvp.Key))
                         lines.Add($"Focus|{kvp.Key}|{kvp.Value}");
-                foreach (var kvp in settings.AccumulatedKillsForAttribute)
+                foreach (var kvp in settings.GetAllKillsForAttribute())
                     if (!string.IsNullOrEmpty(kvp.Key))
                         lines.Add($"Attr|{kvp.Key}|{kvp.Value}");
                 AtomicWriteAllLines(filePath, lines);
                 JustPointsLogger.Info(
                 $"SaveData completed to '{filePath}': " +
-                $"Kills=[{FormatDict(settings.AccumulatedKills)}], " +
-                $"Focus=[{FormatDict(settings.AccumulatedKillsForFocus)}], " +
-                $"Attr=[{FormatDict(settings.AccumulatedKillsForAttribute)}]");
+                $"Kills=[{FormatDict(settings.GetAllKills())}], " +
+                $"KO=[{FormatDict(settings.GetAllKnockouts())}], " +
+                $"Focus=[{FormatDict(settings.GetAllKillsForFocus())}], " +
+                $"Attr=[{FormatDict(settings.GetAllKillsForAttribute())}]");
             }
             catch (Exception ex) { LogError("SaveData", ex); }
         }
@@ -868,6 +1220,7 @@ CampaignIdPrefix + currentCampaignId
             return string.Join(", ", dict.Select(kvp => $"{kvp.Key}:{kvp.Value}"));
         }
         private static void AtomicWriteAllLines(string path, IEnumerable<string> lines)
+
         {
             try
             {
@@ -889,19 +1242,22 @@ CampaignIdPrefix + currentCampaignId
                 if (settings == null) return;
                 var currentIds = GetCurrentClanMemberIds();
                 if (currentIds.Count == 0) return;
-                var staleKills = settings.AccumulatedKills.Keys
-                .Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleKills) settings.AccumulatedKills.Remove(id);
-                var staleFocus = settings.AccumulatedKillsForFocus.Keys
-                .Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleFocus) settings.AccumulatedKillsForFocus.Remove(id);
-                var staleAttr = settings.AccumulatedKillsForAttribute.Keys
-                .Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleAttr) settings.AccumulatedKillsForAttribute.Remove(id);
-                int totalRemoved = staleKills.Count + staleFocus.Count + staleAttr.Count;
+                var killsDict = settings.GetAllKills();
+                var koDict = settings.GetAllKnockouts();
+                var focusDict = settings.GetAllKillsForFocus();
+                var attrDict = settings.GetAllKillsForAttribute();
+                var staleKills = killsDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
+                foreach (var id in staleKills) killsDict.Remove(id);
+                var staleKo = koDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
+                foreach (var id in staleKo) koDict.Remove(id);
+                var staleFocus = focusDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
+                foreach (var id in staleFocus) focusDict.Remove(id);
+                var staleAttr = attrDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
+                foreach (var id in staleAttr) attrDict.Remove(id);
+                int totalRemoved = staleKills.Count + staleKo.Count + staleFocus.Count + staleAttr.Count;
                 if (totalRemoved > 0)
                 {
-                    JustPointsLogger.Info($"CleanupStaleHeroes removed {totalRemoved} stale entries (Kills:[{string.Join(",", staleKills)}], Focus:[{string.Join(",", staleFocus)}], Attr:[{string.Join(",", staleAttr)}]).");
+                    JustPointsLogger.Info($"CleanupStaleHeroes removed {totalRemoved} stale entries.");
                     SaveData();
                 }
             }
@@ -913,7 +1269,7 @@ CampaignIdPrefix + currentCampaignId
         }
     }
     // =========================================================================
-    // MISSION BEHAVIOR — только для счётчика убийств
+    // MISSION BEHAVIOR — для счётчика убийств и оглушений
     // =========================================================================
     public class JustPointsMissionBehavior : MissionBehavior
     {
