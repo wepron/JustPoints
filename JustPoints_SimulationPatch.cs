@@ -66,6 +66,7 @@ namespace JustPoints
         }
 
         public static void ApplySimulatedHitRewardPostfix(
+            MapEventSide __instance,
             CharacterObject strikerTroop,
             CharacterObject attackedTroop,
             int damage,
@@ -81,7 +82,8 @@ namespace JustPoints
                 if (strikerTroop == null || attackedTroop == null) return;
                 if (strikerTroop.HeroObject == null) return;
 
-                JustPointsSubModule.Current?.OnSimulatedHitInternal(strikerTroop, attackedTroop, damage, isKnockout);
+                MapEvent mapEvent = __instance?.MapEvent;
+                JustPointsSubModule.Current?.OnSimulatedHitInternal(mapEvent, strikerTroop, attackedTroop, damage, isKnockout);
             }
             catch (Exception ex)
             {

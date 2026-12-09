@@ -86,6 +86,25 @@ namespace JustPoints
             }
         }
 
+        private bool _countClanSimulatedBattles = true;
+        [SettingPropertyGroup("{=JP_GroupMain}Main")]
+        [SettingPropertyBool("{=JP_CountClanSimulated}Count other clan parties' simulated battles", Order = 4, RequireRestart = false,
+            HintText = "{=JP_CountClanSimulated_Hint}Count kills and knockouts scored by your clan members leading or fighting in separate clan parties, caravans, or sieges across the map.")]
+        public bool CountClanSimulatedBattles
+        {
+            get => _countClanSimulatedBattles;
+            set
+            {
+                if (_countClanSimulatedBattles != value)
+                {
+                    _countClanSimulatedBattles = value;
+                    OnPropertyChanged(nameof(CountClanSimulatedBattles));
+                    JustPointsLogger.Info($"Setting changed: CountClanSimulatedBattles = {value}");
+                }
+            }
+        }
+
+
         // =============================================================
         // KNOCKOUTS
         // =============================================================

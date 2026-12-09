@@ -46,6 +46,20 @@ namespace JustPoints
             Write("INFO", message, null);
         }
 
+        public static void BlankLine()
+        {
+            if (!IsLoggingEnabled()) return;
+            lock (_lock)
+            {
+                try
+                {
+                    File.AppendAllText(GetCurrentLogPath(), Environment.NewLine);
+                }
+                catch { }
+            }
+        }
+
+
         public static void Debug(string message)
         {
             if (!IsLoggingEnabled()) return;

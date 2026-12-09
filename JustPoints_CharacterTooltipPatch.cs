@@ -117,12 +117,9 @@ namespace JustPoints
 
             string current = hintVm.HintText?.ToString() ?? string.Empty;
 
-            if (!_baseHintTexts.TryGetValue(hintVm, out string baseText))
-            {
-                int markerIdx = current.IndexOf("\n\nJust Points:", StringComparison.Ordinal);
-                baseText = markerIdx >= 0 ? current.Substring(0, markerIdx) : current;
-                _baseHintTexts.Add(hintVm, baseText);
-            }
+            // Отрезаем нашу предыдущую приписку, если она уже была добавлена, оставляя актуальный базовый текст
+            int markerIdx = current.IndexOf("\n\nJust Points:", StringComparison.Ordinal);
+            string baseText = markerIdx >= 0 ? current.Substring(0, markerIdx) : current;
 
             string combined = string.IsNullOrEmpty(extraLine)
                 ? baseText
@@ -130,5 +127,6 @@ namespace JustPoints
 
             hintVm.HintText = new TextObject("{=!}" + combined);
         }
+
     }
 }
