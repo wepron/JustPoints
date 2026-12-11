@@ -263,12 +263,18 @@
     </Reference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="JustPoints_BattleTracker.cs" />
     <Compile Include="JustPoints_CharacterTooltipPatch.cs" />
+    <Compile Include="JustPoints_HerosPathIntegration.cs" />
     <Compile Include="JustPoints_Logger.cs" />
+    <Compile Include="JustPoints_MissionBehavior.cs" />
+    <Compile Include="JustPoints_Progression.cs" />
     <Compile Include="JustPoints_Settings.cs" />
     <Compile Include="JustPoints_SimulationPatch.cs" />
+    <Compile Include="JustPoints_Storage.cs" />
     <Compile Include="JustPoints_SubModule.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
+  <ItemGroup />
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>
