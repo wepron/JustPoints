@@ -76,11 +76,11 @@ namespace JustPoints
                         attrLine.SetTextVariable("CUR", curAttrKills);
                         attrLine.SetTextVariable("REQ", attrReq);
 
-                        SetHintExtraLine(__instance.UnspentAttributePointsHint, attrLine.ToString());
+                        SetHintExtraText(__instance.UnspentAttributePointsHint, attrLine.ToString());
                     }
                     else
                     {
-                        SetHintExtraLine(__instance.UnspentAttributePointsHint, null);
+                        SetHintExtraText(__instance.UnspentAttributePointsHint, null);
                     }
                 }
 
@@ -97,11 +97,11 @@ namespace JustPoints
                         focusLine.SetTextVariable("CUR", curFocusKills);
                         focusLine.SetTextVariable("REQ", focusReq);
 
-                        SetHintExtraLine(__instance.UnspentCharacterPointsHint, focusLine.ToString());
+                        SetHintExtraText(__instance.UnspentCharacterPointsHint, focusLine.ToString());
                     }
                     else
                     {
-                        SetHintExtraLine(__instance.UnspentCharacterPointsHint, null);
+                        SetHintExtraText(__instance.UnspentCharacterPointsHint, null);
                     }
                 }
             }
@@ -111,22 +111,21 @@ namespace JustPoints
             }
         }
 
-        private static void SetHintExtraLine(HintViewModel hintVm, string extraLine)
+        private static void SetHintExtraText(HintViewModel hintVm, string extraText)
         {
             if (hintVm == null) return;
 
-            string current = hintVm.HintText?.ToString() ?? string.Empty;
+            if (!_baseHintTexts.TryGetValue(hintVm, out string baseText))
+            {
+                baseText = hintVm.HintText?.ToString() ?? string.Empty;
+                _baseHintTexts.Add(hintVm, baseText);
+            }
 
-            // Отрезаем нашу предыдущую приписку, если она уже была добавлена, оставляя актуальный базовый текст
-            int markerIdx = current.IndexOf("\n\nJust Points:", StringComparison.Ordinal);
-            string baseText = markerIdx >= 0 ? current.Substring(0, markerIdx) : current;
-
-            string combined = string.IsNullOrEmpty(extraLine)
+            string combined = string.IsNullOrEmpty(extraText)
                 ? baseText
-                : (string.IsNullOrEmpty(baseText) ? extraLine : baseText + "\n\n" + extraLine);
+                : (string.IsNullOrEmpty(baseText) ? extraText : baseText + "\n\n" + extraText);
 
             hintVm.HintText = new TextObject("{=!}" + combined);
         }
-
     }
 }

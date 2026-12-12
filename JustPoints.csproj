@@ -53,12 +53,20 @@
       <HintPath>D:\Games\Mount.and.Blade.II.Bannerlord.v1.5.7-P2P\Modules\Bannerlord.Harmony\bin\Win64_Shipping_Client\0Harmony.dll</HintPath>
       <Private>False</Private>
     </Reference>
+    <Reference Include="Bannerlord.UIExtenderEx">
+      <HintPath>D:\Games\Mount.and.Blade.II.Bannerlord.v1.5.7-P2P\Modules\Bannerlord.UIExtenderEx\bin\Win64_Shipping_Client\Bannerlord.UIExtenderEx.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
     <Reference Include="MCM.UI.Adapter.MCMv5">
       <HintPath>D:\Games\Mount.and.Blade.II.Bannerlord.v1.5.7-P2P\Modules\Bannerlord.MBOptionScreen\bin\Win64_Shipping_Client\MCM.UI.Adapter.MCMv5.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="MCMv5">
       <HintPath>D:\Games\Mount.and.Blade.II.Bannerlord.v1.5.7-P2P\Modules\Bannerlord.MBOptionScreen\bin\Win64_Shipping_Client\MCMv5.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>D:\Games\Mount.and.Blade.II.Bannerlord.v1.5.7-P2P\bin\Win64_Shipping_Client\Newtonsoft.Json.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="TaleWorlds.AchievementSystem">
@@ -263,6 +271,7 @@
     </Reference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="JustPointsEncyclopediaExtension.cs" />
     <Compile Include="JustPoints_BattleTracker.cs" />
     <Compile Include="JustPoints_CharacterTooltipPatch.cs" />
     <Compile Include="JustPoints_HerosPathIntegration.cs" />

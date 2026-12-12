@@ -8,6 +8,7 @@ using TaleWorlds.Core;
 using TaleWorlds.Library;
 using TaleWorlds.ModuleManager;
 using TaleWorlds.MountAndBlade;
+using Bannerlord.UIExtenderEx;
 
 namespace JustPoints
 {
@@ -16,6 +17,7 @@ namespace JustPoints
         public static JustPointsSubModule Current { get; private set; }
 
         private Harmony _harmony;
+        private UIExtender _uiExtender;
         private readonly JustPointsBattleTracker _battleTracker = new JustPointsBattleTracker();
         private bool _isGameFullyLoaded = false;
 
@@ -43,6 +45,11 @@ namespace JustPoints
                 JustPointsCharacterTooltipPatch.Apply(_harmony);
                 JustPointsSimulationPatch.Apply(_harmony);
 
+                // Инициализация UIExtenderEx (находит все [PrefabExtension] и [ViewModelMixin] в нашей сборке)
+                _uiExtender = UIExtender.Create("JustPoints");
+                _uiExtender.Register(typeof(JustPointsSubModule).Assembly);
+                _uiExtender.Enable();
+
                 string modVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "unknown";
                 string appVer = ApplicationVersion.FromParametersFile().ToString();
                 string runtimeVer = Environment.Version?.ToString() ?? "unknown";
@@ -54,6 +61,20 @@ namespace JustPoints
             {
                 JustPointsLogger.Error("OnSubModuleLoad", ex);
             }
+        }
+
+        protected override void OnSubModuleUnloaded()
+        {
+            try
+            {
+                _uiExtender?.Disable();
+                _harmony?.UnpatchAll("bannerlord.mod.justpoints");
+            }
+            catch (Exception ex)
+            {
+                JustPointsLogger.Error("OnSubModuleUnloaded", ex);
+            }
+            base.OnSubModuleUnloaded();
         }
 
         protected override void OnGameStart(Game game, IGameStarter gameStarterObject)
@@ -103,6 +124,7 @@ namespace JustPoints
                 if (mission.GetMissionBehavior<JustPointsMissionBehavior>() == null)
                 {
                     mission.AddMissionBehavior(new JustPointsMissionBehavior(this));
+                    _battleTracker.OnBattleMissionInitialized();
                     string playerMapEventType = MapEvent.PlayerMapEvent?.EventType.ToString() ?? "null";
                     JustPointsLogger.Info($"Mission init: Scene='{mission.SceneName ?? "unknown"}', CombatType={mission.CombatType}, IsInRealBattle={_battleTracker.IsInRealBattle}, PlayerMapEvent={playerMapEventType}");
                 }
@@ -112,6 +134,7 @@ namespace JustPoints
                 JustPointsLogger.Error("OnMissionBehaviorInitialize", ex);
             }
         }
+
 
         private void OnCampaignReady(CampaignGameStarter starter)
         {

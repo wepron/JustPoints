@@ -1,4 +1,5 @@
-﻿using System;
+﻿using Newtonsoft.Json;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -10,10 +11,18 @@ namespace JustPoints
 {
     internal static class JustPointsStorage
     {
-        private const string DataFileName = "data.txt";
-        private const string LegacySaveFileName = "JustPointsData.txt";
-        private const string FileMarker = "#JustPoints v1.0";
-        private const string CampaignIdPrefix = "CampaignId|";
+        private const string JsonFileName = "data.json";
+        private const string LegacyTxtFileName = "data.txt";
+        private const string LegacyUnifiedFileName = "JustPointsData.txt";
+        private const string LegacyFileMarker = "#JustPoints v1.0";
+        private const string LegacyCampaignIdPrefix = "CampaignId|";
+
+        private sealed class CampaignStorageDto
+        {
+            public int Version { get; set; } = 2;
+            public string CampaignId { get; set; }
+            public Dictionary<string, HeroCombatData> Heroes { get; set; } = new Dictionary<string, HeroCombatData>(StringComparer.Ordinal);
+        }
 
         public static string DataFolder
         {
@@ -36,10 +45,10 @@ namespace JustPoints
             return Path.Combine(DataFolder, safeId);
         }
 
-        private static string GetDataFilePath(string campaignId)
+        private static string GetJsonFilePath(string campaignId)
         {
             string folder = GetCampaignFolder(campaignId);
-            return folder == null ? null : Path.Combine(folder, DataFileName);
+            return folder == null ? null : Path.Combine(folder, JsonFileName);
         }
 
         private static string SanitizeFolderName(string name)
@@ -81,78 +90,54 @@ namespace JustPoints
                     return;
                 }
 
-                string filePath = GetDataFilePath(currentCampaignId);
-                if (string.IsNullOrEmpty(filePath)) return;
+                string jsonPath = GetJsonFilePath(currentCampaignId);
+                if (string.IsNullOrEmpty(jsonPath)) return;
 
-                if (!File.Exists(filePath))
-                    MigrateLegacyIfAny(currentCampaignId, filePath);
-
-                if (!File.Exists(filePath))
+                if (!File.Exists(jsonPath))
                 {
-                    JustPointsLogger.Info($"LoadData: No existing data file at '{filePath}' (new campaign or first run).");
-                    return;
-                }
-
-                string[] lines = File.ReadAllLines(filePath);
-                if (lines.Length < 1) return;
-
-                if (!string.Equals(lines[0].Trim(), FileMarker, StringComparison.Ordinal))
-                {
-                    JustPointsLogger.Warn($"LoadData: Invalid file marker '{lines[0]}' in '{filePath}'.");
-                    return;
-                }
-
-                int dataStart = 1;
-                if (lines.Length >= 2 && lines[1].StartsWith(CampaignIdPrefix, StringComparison.Ordinal))
-                {
-                    string storedId = lines[1].Substring(CampaignIdPrefix.Length);
-                    if (!string.Equals(storedId, currentCampaignId, StringComparison.Ordinal))
+                    if (TryMigrateFromLegacyTxt(currentCampaignId, jsonPath, settings))
                     {
-                        JustPointsLogger.Warn($"LoadData: CampaignId mismatch in '{filePath}' (expected '{currentCampaignId}', found '{storedId}').");
+                        SaveData();
                         return;
                     }
-                    dataStart = 2;
                 }
 
-                for (int i = dataStart; i < lines.Length; i++)
+                if (!File.Exists(jsonPath))
                 {
-                    string line = lines[i];
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    string[] parts = line.Split('|');
-                    if (parts.Length < 3) continue;
+                    JustPointsLogger.Info($"LoadData: No existing data file at '{jsonPath}' (new campaign or first run).");
+                    return;
+                }
 
-                    string type = parts[0];
-                    string heroId = parts[1];
-                    string value = parts[2];
-                    if (string.IsNullOrEmpty(heroId)) continue;
+                string rawJson = File.ReadAllText(jsonPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(rawJson)) return;
 
-                    switch (type)
+                var dto = JsonConvert.DeserializeObject<CampaignStorageDto>(rawJson);
+                if (dto == null)
+                {
+                    JustPointsLogger.Warn($"LoadData: Failed to deserialize '{jsonPath}'.");
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(dto.CampaignId) &&
+                    !string.Equals(dto.CampaignId, currentCampaignId, StringComparison.Ordinal))
+                {
+                    JustPointsLogger.Warn($"LoadData: CampaignId mismatch in '{jsonPath}' (expected '{currentCampaignId}', found '{dto.CampaignId}').");
+                    return;
+                }
+
+                if (dto.Heroes != null)
+                {
+                    var allHeroData = settings.GetAllHeroData();
+                    foreach (var kvp in dto.Heroes)
                     {
-                        case "Kills":
-                            if (int.TryParse(value, out int kills))
-                                settings.SetKillsForHeroById(heroId, kills);
-                            break;
-                        case "KO":
-                            if (int.TryParse(value, out int ko))
-                                settings.SetKnockoutsForHeroById(heroId, ko);
-                            break;
-                        case "Focus":
-                            if (int.TryParse(value, out int fk))
-                                settings.SetKillsForFocusById(heroId, fk);
-                            break;
-                        case "Attr":
-                            if (int.TryParse(value, out int ak))
-                                settings.SetKillsForAttributeById(heroId, ak);
-                            break;
+                        if (string.IsNullOrEmpty(kvp.Key) || kvp.Value == null) continue;
+                        if (kvp.Value.TierTakedowns == null)
+                            kvp.Value.TierTakedowns = new Dictionary<int, int>();
+                        allHeroData[kvp.Key] = kvp.Value;
                     }
                 }
 
-                JustPointsLogger.Info(
-                    $"LoadData completed from '{filePath}': " +
-                    $"Kills=[{FormatDict(settings.GetAllKills())}], " +
-                    $"KO=[{FormatDict(settings.GetAllKnockouts())}], " +
-                    $"Focus=[{FormatDict(settings.GetAllKillsForFocus())}], " +
-                    $"Attr=[{FormatDict(settings.GetAllKillsForAttribute())}]");
+                JustPointsLogger.Info($"LoadData completed from '{jsonPath}': Loaded {settings.GetAllHeroData().Count} hero record(s).");
             }
             catch (Exception ex)
             {
@@ -170,40 +155,24 @@ namespace JustPoints
                 string currentCampaignId = Campaign.Current.UniqueGameId;
                 if (string.IsNullOrEmpty(currentCampaignId)) return;
 
-                string filePath = GetDataFilePath(currentCampaignId);
-                if (string.IsNullOrEmpty(filePath)) return;
+                string jsonPath = GetJsonFilePath(currentCampaignId);
+                if (string.IsNullOrEmpty(jsonPath)) return;
 
-                string dir = Path.GetDirectoryName(filePath);
+                string dir = Path.GetDirectoryName(jsonPath);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
 
-                var lines = new List<string>
+                var dto = new CampaignStorageDto
                 {
-                    FileMarker,
-                    CampaignIdPrefix + currentCampaignId
+                    Version = 2,
+                    CampaignId = currentCampaignId,
+                    Heroes = new Dictionary<string, HeroCombatData>(settings.GetAllHeroData(), StringComparer.Ordinal)
                 };
 
-                foreach (var kvp in settings.GetAllKills())
-                    if (!string.IsNullOrEmpty(kvp.Key))
-                        lines.Add($"Kills|{kvp.Key}|{kvp.Value}");
-                foreach (var kvp in settings.GetAllKnockouts())
-                    if (!string.IsNullOrEmpty(kvp.Key))
-                        lines.Add($"KO|{kvp.Key}|{kvp.Value}");
-                foreach (var kvp in settings.GetAllKillsForFocus())
-                    if (!string.IsNullOrEmpty(kvp.Key))
-                        lines.Add($"Focus|{kvp.Key}|{kvp.Value}");
-                foreach (var kvp in settings.GetAllKillsForAttribute())
-                    if (!string.IsNullOrEmpty(kvp.Key))
-                        lines.Add($"Attr|{kvp.Key}|{kvp.Value}");
+                string serialized = JsonConvert.SerializeObject(dto, Formatting.Indented);
+                AtomicWriteAllText(jsonPath, serialized);
 
-                AtomicWriteAllLines(filePath, lines);
-
-                JustPointsLogger.Info(
-                    $"SaveData completed to '{filePath}': " +
-                    $"Kills=[{FormatDict(settings.GetAllKills())}], " +
-                    $"KO=[{FormatDict(settings.GetAllKnockouts())}], " +
-                    $"Focus=[{FormatDict(settings.GetAllKillsForFocus())}], " +
-                    $"Attr=[{FormatDict(settings.GetAllKillsForAttribute())}]");
+                JustPointsLogger.Info($"SaveData completed to '{jsonPath}' ({dto.Heroes.Count} hero record(s)).");
             }
             catch (Exception ex)
             {
@@ -221,27 +190,15 @@ namespace JustPoints
                 var currentIds = GetCurrentClanMemberIds(isGameFullyLoaded);
                 if (currentIds.Count == 0) return;
 
-                var killsDict = settings.GetAllKills();
-                var koDict = settings.GetAllKnockouts();
-                var focusDict = settings.GetAllKillsForFocus();
-                var attrDict = settings.GetAllKillsForAttribute();
+                var heroData = settings.GetAllHeroData();
+                var staleIds = heroData.Keys.Where(id => !currentIds.Contains(id)).ToList();
 
-                var staleKills = killsDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleKills) killsDict.Remove(id);
-
-                var staleKo = koDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleKo) koDict.Remove(id);
-
-                var staleFocus = focusDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleFocus) focusDict.Remove(id);
-
-                var staleAttr = attrDict.Keys.Where(id => !currentIds.Contains(id)).ToList();
-                foreach (var id in staleAttr) attrDict.Remove(id);
-
-                int totalRemoved = staleKills.Count + staleKo.Count + staleFocus.Count + staleAttr.Count;
-                if (totalRemoved > 0)
+                if (staleIds.Count > 0)
                 {
-                    JustPointsLogger.Info($"CleanupStaleHeroes removed {totalRemoved} stale entries.");
+                    foreach (string id in staleIds)
+                        heroData.Remove(id);
+
+                    JustPointsLogger.Info($"CleanupStaleHeroes removed {staleIds.Count} stale hero record(s).");
                     SaveData();
                 }
             }
@@ -250,13 +207,14 @@ namespace JustPoints
                 JustPointsLogger.Error("CleanupStaleHeroes", ex);
             }
         }
+
         public static void CleanupOrphanedCampaignFolders(string currentCampaignId)
         {
             try
             {
                 string savesRoot = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                "Mount and Blade II Bannerlord", "Game Saves");
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    "Mount and Blade II Bannerlord", "Game Saves");
                 if (!Directory.Exists(savesRoot))
                 {
                     JustPointsLogger.Warn($"CleanupOrphaned: Game Saves folder not found at '{savesRoot}'.");
@@ -328,53 +286,78 @@ namespace JustPoints
             }
             return result;
         }
-        private static void MigrateLegacyIfAny(string campaignId, string newPath)
+        private static bool TryMigrateFromLegacyTxt(string campaignId, string jsonPath, JustPointsSettings settings)
         {
             try
             {
-                if (File.Exists(newPath)) return;
                 string folder = GetCampaignFolder(campaignId);
-                if (folder == null) return;
-                string flatPath = Path.Combine(DataFolder, SanitizeFolderName(campaignId) + ".txt");
-                if (TryCopyLegacyWithMatchingId(flatPath, campaignId, newPath))
+                if (folder == null) return false;
+                string[] candidates =
                 {
-                    JustPointsLogger.Info($"Migrated legacy flat file '{flatPath}' -> '{newPath}'.");
-                    try { File.Delete(flatPath); } catch { }
-                    return;
-                }
-                string legacyPath = Path.Combine(DataFolder, LegacySaveFileName);
-                if (TryCopyLegacyWithMatchingId(legacyPath, campaignId, newPath))
+Path.Combine(folder, LegacyTxtFileName),
+Path.Combine(DataFolder, SanitizeFolderName(campaignId) + ".txt"),
+Path.Combine(DataFolder, LegacyUnifiedFileName)
+};
+                foreach (string legacyPath in candidates)
                 {
-                    JustPointsLogger.Info($"Migrated legacy unified file '{legacyPath}' -> '{newPath}'.");
+                    if (!File.Exists(legacyPath)) continue;
+                    string[] lines = File.ReadAllLines(legacyPath);
+                    if (lines.Length < 2) continue;
+                    if (!string.Equals(lines[0].Trim(), LegacyFileMarker, StringComparison.Ordinal)) continue;
+                    int dataStart = 1;
+                    if (lines[1].StartsWith(LegacyCampaignIdPrefix, StringComparison.Ordinal))
+                    {
+                        string storedId = lines[1].Substring(LegacyCampaignIdPrefix.Length);
+                        if (!string.Equals(storedId, campaignId, StringComparison.Ordinal)) continue;
+                        dataStart = 2;
+                    }
+                    bool hasExplicitStatKills = false;
+                    for (int i = dataStart; i < lines.Length; i++)
+                    {
+                        string line = lines[i];
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        string[] parts = line.Split('|');
+                        if (parts.Length < 3) continue;
+                        string type = parts[0];
+                        string heroId = parts[1];
+                        if (string.IsNullOrEmpty(heroId)) continue;
+                        if (!int.TryParse(parts[2], out int intVal)) continue;
+                        var data = settings.GetOrCreateHeroDataById(heroId);
+                        switch (type)
+                        {
+                            case "Kills": data.Kills = intVal; break;
+                            case "KO": data.KO = intVal; break;
+                            case "Focus": data.FocusKills = intVal; break;
+                            case "Attr": data.AttrKills = intVal; break;
+                            case "StatKills": data.StatKills = intVal; hasExplicitStatKills = true; break;
+                            case "StatKO": data.StatKO = intVal; break;
+                            case "StatBattles": data.StatBattles = intVal; break;
+                            case "StatWins": data.StatWins = intVal; break;
+                            case "StatLosses": data.StatLosses = intVal; break;
+                            case "StatDowns": data.StatDowns = intVal; break;
+                            case "StatBestBattle": data.StatBestBattle = intVal; break;
+                            case "StatBestStreak": data.StatBestStreak = intVal; break;
+                            case "StatCurStreak": data.StatCurStreak = intVal; break;
+                        }
+                    }
+                    if (!hasExplicitStatKills)
+                    {
+                        foreach (var kvp in settings.GetAllHeroData())
+                        {
+                            if (kvp.Value.Kills > 0)
+                                kvp.Value.StatKills = kvp.Value.Kills;
+                        }
+                    }
+                    JustPointsLogger.Info($"Migrated legacy data from '{legacyPath}' -> '{jsonPath}'.");
+                    try { File.Delete(legacyPath); } catch { }
+                    return true;
                 }
             }
             catch (Exception ex)
             {
-                JustPointsLogger.Error("MigrateLegacyIfAny", ex);
+                JustPointsLogger.Error("TryMigrateFromLegacyTxt", ex);
             }
-        }
-        private static bool TryCopyLegacyWithMatchingId(string legacyPath, string campaignId, string newPath)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(legacyPath) || !File.Exists(legacyPath)) return false;
-                string[] lines = File.ReadAllLines(legacyPath);
-                if (lines.Length < 2) return false;
-                if (!string.Equals(lines[0].Trim(), FileMarker, StringComparison.Ordinal)) return false;
-                if (!lines[1].StartsWith(CampaignIdPrefix, StringComparison.Ordinal)) return false;
-                string storedId = lines[1].Substring(CampaignIdPrefix.Length);
-                if (!string.Equals(storedId, campaignId, StringComparison.Ordinal)) return false;
-                string dir = Path.GetDirectoryName(newPath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-                AtomicWriteAllLines(newPath, lines);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                JustPointsLogger.Error("TryCopyLegacyWithMatchingId", ex);
-                return false;
-            }
+            return false;
         }
         private static string ExtractUniqueGameIdFromSave(string savPath)
         {
@@ -383,6 +366,7 @@ namespace JustPoints
                 using (var fs = new FileStream(savPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     const string marker = "\"UniqueGameId\":\"";
+
                     const int maxHeaderBytes = 1024 * 1024;
                     byte[] chunk = new byte[4096];
                     var sb = new StringBuilder();
@@ -416,24 +400,18 @@ namespace JustPoints
                 return null;
             }
         }
-        private static string FormatDict(Dictionary<string, int> dict)
-        {
-            if (dict == null || dict.Count == 0) return "empty";
-            return string.Join(", ", dict.Select(kvp => $"{kvp.Key}:{kvp.Value}"));
-        }
-        private static void AtomicWriteAllLines(string path, IEnumerable<string> lines)
-
+        private static void AtomicWriteAllText(string path, string content)
         {
             try
             {
                 string tmp = path + ".tmp";
-                File.WriteAllLines(tmp, lines);
+                File.WriteAllText(tmp, content, Encoding.UTF8);
                 if (File.Exists(path)) File.Delete(path);
                 File.Move(tmp, path);
             }
             catch (Exception ex)
             {
-                JustPointsLogger.Error($"AtomicWriteAllLines({path})", ex);
+                JustPointsLogger.Error($"AtomicWriteAllText({path})", ex);
             }
         }
     }

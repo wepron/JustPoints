@@ -6,20 +6,30 @@ using TaleWorlds.CampaignSystem.MapEvents;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.Core;
 using TaleWorlds.MountAndBlade;
+using static TaleWorlds.MountAndBlade.Mission;
 
 namespace JustPoints
 {
     internal sealed class JustPointsBattleTracker
     {
-        private class BattleTally
+        private class BattleContext
         {
-            public readonly Dictionary<Hero, int> Kills = new Dictionary<Hero, int>();
-            public readonly Dictionary<Hero, int> Knockouts = new Dictionary<Hero, int>();
+            public readonly Dictionary<Hero, BattleParticipantRecord> Records = new Dictionary<Hero, BattleParticipantRecord>();
+            public readonly Dictionary<Hero, BattleSideEnum> Sides = new Dictionary<Hero, BattleSideEnum>();
+
+            public BattleParticipantRecord GetOrCreateRecord(Hero hero)
+            {
+                if (!Records.TryGetValue(hero, out var rec))
+                {
+                    rec = new BattleParticipantRecord();
+                    Records[hero] = rec;
+                }
+                return rec;
+            }
         }
 
-        private readonly Dictionary<MapEvent, BattleTally> _remoteClanBattles = new Dictionary<MapEvent, BattleTally>();
-        private readonly Dictionary<Hero, int> _killsInCurrentBattle = new Dictionary<Hero, int>();
-        private readonly Dictionary<Hero, int> _knockoutsInCurrentBattle = new Dictionary<Hero, int>();
+        private readonly Dictionary<MapEvent, BattleContext> _remoteClanBattles = new Dictionary<MapEvent, BattleContext>();
+        private BattleContext _currentPlayerBattle = new BattleContext();
         private readonly HashSet<string> _loggedFirstKillHeroesInBattle = new HashSet<string>();
 
         private bool _isInRealBattle = false;
@@ -51,8 +61,7 @@ namespace JustPoints
 
         private void ResetBattleStats()
         {
-            _killsInCurrentBattle.Clear();
-            _knockoutsInCurrentBattle.Clear();
+            _currentPlayerBattle = new BattleContext();
             _loggedFirstKillHeroesInBattle.Clear();
             _fallbackDetectorUsedInBattle = false;
             _statTotalDeaths = 0;
@@ -77,6 +86,77 @@ namespace JustPoints
                 _remoteClanBattles.Remove(e);
         }
 
+        public void OnBattleMissionInitialized()
+        {
+            try
+            {
+                if (!_isInRealBattle) return;
+                Hero mainHero = Hero.MainHero;
+                if (mainHero != null && !mainHero.IsWounded && JustPointsProgression.IsClanHeroForCounting(mainHero))
+                {
+                    var rec = _currentPlayerBattle.GetOrCreateRecord(mainHero);
+                    rec.Participated = true;
+                    if (mainHero.PartyBelongedTo?.LeaderHero == mainHero)
+                        rec.IsCommander = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                JustPointsLogger.Error("OnBattleMissionInitialized", ex);
+            }
+        }
+
+        private static void RegisterHealthyClanParticipants(MapEvent mapEvent, BattleContext context)
+        {
+            if (mapEvent == null || context == null) return;
+            try
+            {
+                Hero mainHero = Hero.MainHero;
+                foreach (PartyBase party in mapEvent.InvolvedParties)
+                {
+                    if (party?.MemberRoster == null) continue;
+                    BattleSideEnum side = party.Side;
+
+                    for (int i = 0; i < party.MemberRoster.Count; i++)
+                    {
+                        var element = party.MemberRoster.GetElementCopyAtIndex(i);
+                        Hero hero = element.Character?.HeroObject;
+                        if (hero == null || !JustPointsProgression.IsClanHeroForCounting(hero)) continue;
+
+                        if (!context.Sides.ContainsKey(hero))
+                            context.Sides[hero] = side;
+
+                        // ГГ не участвует в авторасчёте ("Отправить войска"), его участие фиксируем только при старте миссии или реальном ударе
+                        if (hero == mainHero) continue;
+
+                        if (!hero.IsWounded)
+                        {
+                            var rec = context.GetOrCreateRecord(hero);
+                            rec.Participated = true;
+                            if (party.LeaderHero == hero || hero.PartyBelongedTo?.LeaderHero == hero)
+                                rec.IsCommander = true;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                JustPointsLogger.Error("RegisterHealthyClanParticipants", ex);
+            }
+        }
+
+        private BattleContext GetOrCreateRemoteBattleContext(MapEvent mapEvent)
+        {
+            if (!_remoteClanBattles.TryGetValue(mapEvent, out BattleContext ctx))
+            {
+                PruneFinalizedRemoteBattles();
+                ctx = new BattleContext();
+                RegisterHealthyClanParticipants(mapEvent, ctx);
+                _remoteClanBattles[mapEvent] = ctx;
+            }
+            return ctx;
+        }
+
         public void OnMapEventStarted(MapEvent mapEvent, PartyBase attackerParty, PartyBase defenderParty)
         {
             try
@@ -89,12 +169,46 @@ namespace JustPoints
                 {
                     _isInRealBattle = true;
                     ResetBattleStats();
+
+                    if (_remoteClanBattles.TryGetValue(mapEvent, out BattleContext existingRemote))
+                    {
+                        _remoteClanBattles.Remove(mapEvent);
+                        foreach (var kvp in existingRemote.Records)
+                            _currentPlayerBattle.Records[kvp.Key] = kvp.Value;
+                        foreach (var kvp in existingRemote.Sides)
+                            _currentPlayerBattle.Sides[kvp.Key] = kvp.Value;
+                    }
+
+                    RegisterHealthyClanParticipants(mapEvent, _currentPlayerBattle);
+
                     string involved = string.Join(", ", mapEvent.InvolvedParties.Select(p => $"{p?.Name}(Side={p?.Side})"));
                     JustPointsLogger.BlankLine();
                     JustPointsLogger.Info(
                         $"Battle started: EventType={mapEvent.EventType}, IsPlayerMapEvent={mapEvent.IsPlayerMapEvent}, " +
                         $"IsHideout={mapEvent.EventType == MapEvent.BattleTypes.Hideout}, Pos={mapEvent.Position}, " +
                         $"Attacker='{attackerParty?.Name}', Defender='{defenderParty?.Name}', Involved=[{involved}]");
+                }
+                else
+                {
+                    bool hasOurClan = false;
+                    foreach (PartyBase p in mapEvent.InvolvedParties)
+                    {
+                        if (p?.Owner != null && JustPointsProgression.IsClanHeroForCounting(p.Owner))
+                        {
+                            hasOurClan = true;
+                            break;
+                        }
+                        if (p?.LeaderHero != null && JustPointsProgression.IsClanHeroForCounting(p.LeaderHero))
+                        {
+                            hasOurClan = true;
+                            break;
+                        }
+                    }
+
+                    if (hasOurClan)
+                    {
+                        GetOrCreateRemoteBattleContext(mapEvent);
+                    }
                 }
             }
             catch (Exception ex)
@@ -108,10 +222,15 @@ namespace JustPoints
             try
             {
                 // 1. Проверяем, не закончился ли удалённый бой с участием наших членов клана
-                if (mapEvent != null && _remoteClanBattles.TryGetValue(mapEvent, out BattleTally remoteTally))
+                if (mapEvent != null && _remoteClanBattles.TryGetValue(mapEvent, out BattleContext remoteCtx))
                 {
                     _remoteClanBattles.Remove(mapEvent);
-                    JustPointsProgression.ProcessBattleTally(mapEvent, remoteTally.Kills, remoteTally.Knockouts, isRemoteClanBattle: true);
+                    bool hasRemoteAction = mapEvent.WinningSide != BattleSideEnum.None ||
+                        remoteCtx.Records.Values.Any(r => r.Kills > 0 || r.Knockouts > 0 || r.Downs > 0);
+                    if (hasRemoteAction)
+                    {
+                        JustPointsProgression.ProcessBattleTally(mapEvent, remoteCtx.Records, remoteCtx.Sides, isRemoteClanBattle: true);
+                    }
                 }
 
                 // 2. Проверяем бой с участием главного отряда игрока
@@ -124,15 +243,27 @@ namespace JustPoints
 
                 bool wasInBattle = _isInRealBattle;
                 _isInRealBattle = false;
-                if (!wasInBattle && _killsInCurrentBattle.Count == 0 && _knockoutsInCurrentBattle.Count == 0 && _statTotalDeaths == 0)
+                if (!wasInBattle && _currentPlayerBattle.Records.Count == 0 && _statTotalDeaths == 0)
                     return;
 
+                bool hasPlayerAction = (mapEvent != null && mapEvent.WinningSide != BattleSideEnum.None) ||
+_statTotalDeaths > 0 || _statTotalUnconscious > 0 ||
+_currentPlayerBattle.Records.Values.Any(r => r.Kills > 0 || r.Knockouts > 0 || r.Downs > 0);
+                if (!hasPlayerAction)
+                {
+                    JustPointsLogger.Info($"Encounter ended without combat (WinningSide={mapEvent?.WinningSide.ToString() ?? "null"}), skipping battle stats.");
+                    ResetBattleStats();
+                    return;
+                }
+                if (_currentPlayerBattle.Sides.Count == 0 && mapEvent != null)
+                {
+                    RegisterHealthyClanParticipants(mapEvent, _currentPlayerBattle);
+                }
                 JustPointsLogger.Info(
-                    $"Battle ended: EventType={mapEvent?.EventType.ToString() ?? "null"}, WinningSide={mapEvent?.WinningSide.ToString() ?? "null"}, " +
-                    $"TrackedKillers={_killsInCurrentBattle.Count}, TrackedKnockouters={_knockoutsInCurrentBattle.Count}, FallbackUsed={_fallbackDetectorUsedInBattle} | " +
-                    $"MissionStats(Deaths={_statTotalDeaths}, Unconscious={_statTotalUnconscious}, NoBattle={_statNoBattle}, NotHuman={_statNotHuman}, NotEnemy={_statNotEnemy}, NoHero={_statNoHero}, OtherClan={_statOtherClan}, DeadKiller={_statDeadKiller})");
-
-                JustPointsProgression.ProcessBattleTally(mapEvent, _killsInCurrentBattle, _knockoutsInCurrentBattle, isRemoteClanBattle: false);
+                $"Battle ended: EventType={mapEvent?.EventType.ToString() ?? "null"}, WinningSide={mapEvent?.WinningSide.ToString() ?? "null"}, " +
+                $"Participants={_currentPlayerBattle.Records.Count}, FallbackUsed={_fallbackDetectorUsedInBattle} | " +
+                $"MissionStats(Deaths={_statTotalDeaths}, Unconscious={_statTotalUnconscious}, NoBattle={_statNoBattle}, NotHuman={_statNotHuman}, NotEnemy={_statNotEnemy}, NoHero={_statNoHero}, OtherClan={_statOtherClan}, DeadKiller={_statDeadKiller})");
+                JustPointsProgression.ProcessBattleTally(mapEvent, _currentPlayerBattle.Records, _currentPlayerBattle.Sides, isRemoteClanBattle: false);
                 ResetBattleStats();
             }
             catch (Exception ex)
@@ -140,18 +271,17 @@ namespace JustPoints
                 JustPointsLogger.Error("OnMapEventEnded", ex);
             }
         }
-
         public void OnAgentRemoved(Agent affectedAgent, Agent affectorAgent, AgentState agentState, KillingBlow killingBlow)
         {
             try
             {
+                if (Mission.Current != null && Mission.Current.CombatType == MissionCombatType.ArenaCombat)
+                    return;
                 bool isKill = agentState == AgentState.Killed;
                 bool isUnconscious = agentState == AgentState.Unconscious;
                 if (!isKill && !isUnconscious) return;
-
                 if (isKill) _statTotalDeaths++;
                 else _statTotalUnconscious++;
-
                 bool inBattle = _isInRealBattle;
                 if (!inBattle && MapEvent.PlayerMapEvent != null)
                 {
@@ -163,8 +293,26 @@ namespace JustPoints
                     _statNoBattle++;
                     return;
                 }
-
-                if (affectedAgent == null || affectorAgent == null) return;
+                if (affectedAgent == null) return;
+                CharacterObject victimChar = affectedAgent.Character as CharacterObject;
+                // 1. Сначала проверяем, не пал ли в бою герой НАШЕГО клана
+                if (affectedAgent.IsHuman &&
+                victimChar?.HeroObject != null &&
+                JustPointsProgression.IsClanHeroForCounting(victimChar.HeroObject))
+                {
+                    Hero victimHero = victimChar.HeroObject;
+                    var victimRec = _currentPlayerBattle.GetOrCreateRecord(victimHero);
+                    victimRec.Participated = true;
+                    if (victimHero.PartyBelongedTo?.LeaderHero == victimHero)
+                        victimRec.IsCommander = true;
+                    victimRec.RecordDown();
+                    if (!_currentPlayerBattle.Sides.ContainsKey(victimHero) && affectedAgent.Team != null)
+                        _currentPlayerBattle.Sides[victimHero] = affectedAgent.Team.Side;
+                    JustPointsLogger.Info(
+                    $"Clan hero downed in battle: '{victimHero.Name}' ({victimHero.StringId}), State={agentState}");
+                }
+                // 2. Затем проверяем, не совершил ли нейтрализацию герой НАШЕГО клана
+                if (affectorAgent == null) return;
                 if (!affectedAgent.IsHuman || !affectorAgent.IsHuman)
                 {
                     _statNotHuman++;
@@ -180,7 +328,6 @@ namespace JustPoints
                     _statNoHero++;
                     return;
                 }
-
                 Hero killerHero = killerChar.HeroObject;
                 if (!JustPointsProgression.IsClanHeroForCounting(killerHero))
                 {
@@ -190,34 +337,23 @@ namespace JustPoints
                         _statOtherClan++;
                     return;
                 }
-
-                if (isKill)
-                {
-                    if (_killsInCurrentBattle.ContainsKey(killerHero))
-                        _killsInCurrentBattle[killerHero]++;
-                    else
-                        _killsInCurrentBattle[killerHero] = 1;
-                }
-                else
-                {
-                    var settings = JustPointsSettings.Instance;
-                    if (settings != null && settings.CountKnockouts)
-                    {
-                        if (_knockoutsInCurrentBattle.ContainsKey(killerHero))
-                            _knockoutsInCurrentBattle[killerHero]++;
-                        else
-                            _knockoutsInCurrentBattle[killerHero] = 1;
-                    }
-                }
-
+                int victimTier = victimChar?.Tier ?? 0;
+                bool isHeroVictim = victimChar != null && (victimChar.IsHero || victimChar.HeroObject != null);
+                var killerRec = _currentPlayerBattle.GetOrCreateRecord(killerHero);
+                killerRec.Participated = true;
+                if (killerHero.PartyBelongedTo?.LeaderHero == killerHero)
+                    killerRec.IsCommander = true;
+                killerRec.RecordTakedown(isKnockout: isUnconscious, victimTier: victimTier, isHeroVictim: isHeroVictim);
+                if (!_currentPlayerBattle.Sides.ContainsKey(killerHero) && affectorAgent.Team != null)
+                    _currentPlayerBattle.Sides[killerHero] = affectorAgent.Team.Side;
                 if (isKill && !_loggedFirstKillHeroesInBattle.Contains(killerHero.StringId))
                 {
                     _loggedFirstKillHeroesInBattle.Add(killerHero.StringId);
                     string victimName = affectedAgent.Character?.Name?.ToString() ?? "Unknown";
                     string weaponClass = killingBlow.WeaponClass.ToString();
                     JustPointsLogger.Info(
-                        $"First kill in battle by '{killerHero.Name}' ({killerHero.StringId}): victim='{victimName}', " +
-                        $"WeaponClass={weaponClass}, DamageType={killingBlow.DamageType}, FallbackDetector={_fallbackDetectorUsedInBattle}");
+                    $"First kill in battle by '{killerHero.Name}' ({killerHero.StringId}): victim='{victimName}' (Tier={victimTier}, IsHero={isHeroVictim}), " +
+                    $"WeaponClass={weaponClass}, DamageType={killingBlow.DamageType}, FallbackDetector={_fallbackDetectorUsedInBattle}");
                 }
             }
             catch (Exception ex)
@@ -225,7 +361,6 @@ namespace JustPoints
                 JustPointsLogger.Error("OnAgentRemoved", ex);
             }
         }
-
         public void OnSimulatedHit(MapEvent mapEvent, CharacterObject strikerTroop, CharacterObject struckTroop, int damage, bool isKnockout)
         {
             try
@@ -234,7 +369,12 @@ namespace JustPoints
                 if (settings == null || !settings.EnableMod) return;
                 if (strikerTroop == null || struckTroop == null) return;
                 Hero killerHero = strikerTroop.HeroObject;
-                if (killerHero == null || !JustPointsProgression.IsClanHeroForCounting(killerHero)) return;
+                Hero victimHero = struckTroop.HeroObject;
+                bool isClanKiller = killerHero != null && JustPointsProgression.IsClanHeroForCounting(killerHero);
+                bool isClanVictim = victimHero != null && JustPointsProgression.IsClanHeroForCounting(victimHero);
+                if (!isClanKiller && !isClanVictim) return;
+                int victimTier = struckTroop.Tier;
+                bool isHeroVictim = struckTroop.IsHero || victimHero != null;
                 var mainParty = MobileParty.MainParty?.Party;
                 bool isPlayerMapEvent = mapEvent != null &&
                 (mapEvent.IsPlayerMapEvent || (mainParty != null && mapEvent.InvolvedParties.Contains(mainParty)));
@@ -244,51 +384,52 @@ namespace JustPoints
                     if (Mission.Current != null) return;
                     if (!settings.CountSimulatedBattles) return;
                     if (!_isInRealBattle) return;
-                    JustPointsLogger.Info(
-                    $"Simulated finishing strike (Player Party): Hero='{killerHero.Name}' ({killerHero.StringId}), " +
-                    $"Victim='{struckTroop.Name}', Damage={damage}, IsKnockout={isKnockout}");
-                    if (isKnockout)
+                    if (isClanVictim)
                     {
-                        if (!settings.CountKnockouts) return;
-                        if (_knockoutsInCurrentBattle.ContainsKey(killerHero))
-                            _knockoutsInCurrentBattle[killerHero]++;
-                        else
-                            _knockoutsInCurrentBattle[killerHero] = 1;
+                        var vRec = _currentPlayerBattle.GetOrCreateRecord(victimHero);
+                        vRec.Participated = true;
+                        if (victimHero.PartyBelongedTo?.LeaderHero == victimHero)
+                            vRec.IsCommander = true;
+                        vRec.RecordDown();
+                        JustPointsLogger.Info(
+                        $"Simulated down (Player Party): Hero='{victimHero.Name}' ({victimHero.StringId}), Attacker='{strikerTroop.Name}', Damage={damage}");
                     }
-                    else
+                    if (isClanKiller)
                     {
-                        if (_killsInCurrentBattle.ContainsKey(killerHero))
-                            _killsInCurrentBattle[killerHero]++;
-                        else
-                            _killsInCurrentBattle[killerHero] = 1;
+                        var kRec = _currentPlayerBattle.GetOrCreateRecord(killerHero);
+                        kRec.Participated = true;
+                        if (killerHero.PartyBelongedTo?.LeaderHero == killerHero)
+                            kRec.IsCommander = true;
+                        kRec.RecordTakedown(isKnockout, victimTier, isHeroVictim);
+                        JustPointsLogger.Info(
+                        $"Simulated finishing strike (Player Party): Hero='{killerHero.Name}' ({killerHero.StringId}), " +
+                        $"Victim='{struckTroop.Name}' (Tier={victimTier}), Damage={damage}, IsKnockout={isKnockout}");
                     }
                     return;
                 }
                 // Вариант 2: Автобой другого отряда/каравана/осады клана на карте
                 if (mapEvent == null || mapEvent.IsFinalized || !settings.CountClanSimulatedBattles) return;
-                if (!_remoteClanBattles.TryGetValue(mapEvent, out BattleTally tally))
+                BattleContext remoteCtx = GetOrCreateRemoteBattleContext(mapEvent);
+                if (isClanVictim)
                 {
-                    PruneFinalizedRemoteBattles();
-                    tally = new BattleTally();
-                    _remoteClanBattles[mapEvent] = tally;
+                    var vRec = remoteCtx.GetOrCreateRecord(victimHero);
+                    vRec.Participated = true;
+                    if (victimHero.PartyBelongedTo?.LeaderHero == victimHero)
+                        vRec.IsCommander = true;
+                    vRec.RecordDown();
+                    JustPointsLogger.Info(
+                    $"Simulated down (Clan Remote [{mapEvent.EventType}]): Hero='{victimHero.Name}' ({victimHero.StringId}), Attacker='{strikerTroop.Name}', Damage={damage}");
                 }
-                JustPointsLogger.Info(
-                $"Simulated finishing strike (Clan Remote [{mapEvent.EventType}]): Hero='{killerHero.Name}' ({killerHero.StringId}), " +
-                $"Victim='{struckTroop.Name}', Damage={damage}, IsKnockout={isKnockout}");
-                if (isKnockout)
+                if (isClanKiller)
                 {
-                    if (!settings.CountKnockouts) return;
-                    if (tally.Knockouts.ContainsKey(killerHero))
-                        tally.Knockouts[killerHero]++;
-                    else
-                        tally.Knockouts[killerHero] = 1;
-                }
-                else
-                {
-                    if (tally.Kills.ContainsKey(killerHero))
-                        tally.Kills[killerHero]++;
-                    else
-                        tally.Kills[killerHero] = 1;
+                    var kRec = remoteCtx.GetOrCreateRecord(killerHero);
+                    kRec.Participated = true;
+                    if (killerHero.PartyBelongedTo?.LeaderHero == killerHero)
+                        kRec.IsCommander = true;
+                    kRec.RecordTakedown(isKnockout, victimTier, isHeroVictim);
+                    JustPointsLogger.Info(
+                    $"Simulated finishing strike (Clan Remote [{mapEvent.EventType}]): Hero='{killerHero.Name}' ({killerHero.StringId}), " +
+                    $"Victim='{struckTroop.Name}' (Tier={victimTier}), Damage={damage}, IsKnockout={isKnockout}");
                 }
             }
             catch (Exception ex)
